@@ -1,10 +1,10 @@
 # ServerBrowser
 
-A server-side web browser mod for Minecraft (Fabric 1.21.11).
+A server-side web browser mod for Minecraft (Fabric 26.3).
 
 ServerBrowser runs a headless Chromium instance on the server and streams web page renders directly to in-game item frame displays using vanilla map packets. Clients do not need to install any mod to view or interact with the displays.
 
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-brightgreen.svg)](https://minecraft.net/)
+[![Minecraft](https://img.shields.io/badge/Minecraft-26.3-brightgreen.svg)](https://minecraft.net/)
 [![Fabric](https://img.shields.io/badge/Loader-Fabric-blue.svg)](https://fabricmc.net/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -12,7 +12,7 @@ ServerBrowser runs a headless Chromium instance on the server and streams web pa
 
 ## Features
 
-- **Server-Side Only**: Vanilla Minecraft clients can connect and see full web displays without installing client-side mods.
+- **Server-Side Only (Optional Simple Voice Chat Audio)**: Vanilla Minecraft clients can connect and see full web displays without installing client-side mods. If [Simple Voice Chat](https://modrinth.com/mod/simple-voice-chat) is installed on server and clients, HTML5 video/YouTube audio is also streamed in 3D positional audio from each screen; without it, video works normally on vanilla clients.
 - **Headless Chromium Engine**: Utilizes Chrome DevTools Protocol (CDP) to render modern web pages, CSS, JavaScript, and HTML5 video players (up to 4K).
 - **6-Directional Mounting**: Mount displays on walls, floors, or ceilings (downward-facing ceiling displays are properly oriented).
 - **Seamless Navigation & Tab Interception**: Automatically redirects `<a target="_blank">`, `window.open()`, and external links to navigate inside the current display without getting stuck.
@@ -26,9 +26,10 @@ ServerBrowser runs a headless Chromium instance on the server and streams web pa
 
 ## Requirements
 
-- **Minecraft**: 1.21.11 (Fabric)
-- **Java**: 21 or higher
+- **Minecraft**: 26.3 (Fabric)
+- **Java**: 25 or higher
 - **Server Host**: Google Chrome, Chromium, or Microsoft Edge installed on the host operating system.
+- **Optional Audio**: [Simple Voice Chat](https://modrinth.com/mod/simple-voice-chat) (`>=2.6.0` for 26.3) on server & clients for 3D positional browser audio (not required for video).
 
 ---
 
@@ -51,6 +52,7 @@ Interactions require holding the dedicated **Remote Wand** bound to the target d
 | **Drag (Toggle)** | Shift + Right Click |
 | **Scroll Up** | Left Click (swing in air) |
 | **Scroll Down** | Shift + Left Click (swing in air) |
+| **Open Control GUI** | Swap Offhand (`F`) |
 
 ---
 
@@ -60,6 +62,7 @@ Interactions require holding the dedicated **Remote Wand** bound to the target d
 
 | Command | Description |
 | :--- | :--- |
+| `/browser` (or `/browser gui`) | Open the interactive vanilla Dialog GUI menu |
 | `/browser help` | Show concise user guide (`/browser help op` for admin commands) |
 | `/browser create [width] [height]` | Spawn a display and receive its Remote Wand |
 | `/browser destroy` | Destroy the display and wand held in hand |
@@ -78,6 +81,10 @@ Interactions require holding the dedicated **Remote Wand** bound to the target d
 | `/browser res <scale>` | Set resolution scale for held display (e.g. 0.5, 1.0, 2.0) |
 | `/browser cursor <scale>` | Set cursor scale for held display (0.01 to 100.0, links with res) |
 | `/browser quality <quality>` | Set JPEG quality for held display (1 to 100) |
+| `/browser volume <0-200>` | Set audio volume percentage for held display (Simple Voice Chat) |
+| `/browser mute` | Toggle audio mute for held display |
+| `/browser audio [on\|off]` | Check audio status or turn audio on/off for held display |
+| `/browser audio_dist <blocks>` | Set 3D audio audible range in blocks |
 | `/browser list` | List active displays and current properties |
 | `/browser info` | View detailed properties of held display |
 
@@ -95,9 +102,13 @@ Interactions require holding the dedicated **Remote Wand** bound to the target d
 | `/browser res_id <id> <scale>` | Set resolution scale for display by ID |
 | `/browser cursor_id <id> <scale>` | Set cursor scale for display by ID (0.01 to 100.0) |
 | `/browser quality_id <id> <quality>` | Set JPEG quality for display by ID |
+| `/browser volume_id <id> <0-200>` | Set volume percentage for display by ID |
+| `/browser audio_id <id> <on\|off>` | Enable or mute audio for display by ID |
+| `/browser audio_dist_id <id> <blocks>` | Set 3D audio range for display by ID |
 | `/browser max_fps <fps>` | Set global server maximum FPS limit (1 to 120) |
 | `/browser max_res <scale>` | Set global server maximum resolution scale limit (0.001+) |
 | `/browser max_quality <quality>` | Set global server maximum JPEG quality limit (1 to 100) |
+| `/browser max_audio_dist <blocks>` | Set global server maximum 3D audio range limit (1 to 512) |
 
 ---
 
@@ -117,12 +128,16 @@ Configuration is located at `config/serverbrowser.json`:
   "maxInteractionDistance": 96.0,
   "enableStealthMode": true,
   "blockedDomains": [],
-  "maxFps": 30,
-  "defaultFps": 14,
+  "maxFps": 60,
+  "defaultFps": 60,
   "maxQuality": 100,
   "defaultQuality": 75,
-  "maxScale": 10.0,
-  "defaultScale": 1.0
+  "maxScale": 50.0,
+  "defaultScale": 1.0,
+  "enableAudio": true,
+  "defaultVolume": 100,
+  "defaultAudioDistance": 32.0,
+  "maxAudioDistance": 128.0
 }
 ```
 

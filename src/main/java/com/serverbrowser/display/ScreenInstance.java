@@ -1,5 +1,7 @@
 package com.serverbrowser.display;
 
+import com.serverbrowser.config.ServerBrowserConfig;
+import com.serverbrowser.mixin.ItemFrameAccessor;
 import com.serverbrowser.render.MapColorPalette;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -9,22 +11,28 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.decoration.ItemFrame;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.saveddata.maps.MapId;
 import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
+import java.awt.geom.Path2D;
 import java.awt.image.BufferedImage;
-import java.lang.reflect.Field;
+import java.awt.image.DataBufferInt;
+import java.awt.image.SinglePixelPackedSampleModel;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListSet;
 
 public class ScreenInstance {
     private static final Logger LOGGER = LoggerFactory.getLogger(ScreenInstance.class);
@@ -41,10 +49,11 @@ public class ScreenInstance {
     private final Set<ItemFrame> frames = ConcurrentHashMap.newKeySet();
     private final Set<BlockPos> placedBlocks = ConcurrentHashMap.newKeySet();
 
-    // タイルごとの前回収集色配列キャッシュ（差分送信によるパケット量 80% 削減）
+    // タイルごとの前回送信色配列キャッシュ（差分送信によるパケット量削減）
     private final Map<Integer, byte[]> lastTileColors = new ConcurrentHashMap<>();
 
-    // 巨大スクリーン用ダブルバッファリング（GCゼロアロケーション）
+    // ダブルバッファリング保護ロック（ScreencastスレッドとRenderスレッドの同時書き込み競合を防止）
+    private final Object imageLock = new Object();
     private BufferedImage doubleBufferA = null;
     private BufferedImage doubleBufferB = null;
     private boolean useBufferA = true;
@@ -53,27 +62,27 @@ public class ScreenInstance {
     private static final ThreadLocal<BufferedImage> REUSABLE_TILE_IMAGE =
         ThreadLocal.withInitial(() -> new BufferedImage(128, 128, BufferedImage.TYPE_INT_RGB));
 
-    private String currentTarget = "https://www.google.com";
-    private int scrollY = 0;
-    private BufferedImage baseImage = null;
+    private volatile String currentTarget = "https://www.google.com";
+    private volatile int scrollY = 0;
+    private volatile BufferedImage baseImage = null;
 
     // ポインター情報
-    private int pointerX = -1;
-    private int pointerY = -1;
-    private int lastPointerTileX = -1;
-    private int lastPointerTileY = -1;
+    private volatile int pointerX = -1;
+    private volatile int pointerY = -1;
+    private volatile int lastPointerTileX = -1;
+    private volatile int lastPointerTileY = -1;
     // 前回カーソルを描画したタイルインデックス集合（マルチタイルでの残像防止・完全消去）
     private final Set<Integer> lastCoveredTiles = ConcurrentHashMap.newKeySet();
 
-    // ポインターのジッター（視線微細ブレ）吸収とスマートアイドル（動画オートハイド）管理
+    // ポインターのジッター吸収とスマートアイドル（動画オートハイド）管理
     private long lastPointerMoveTime = 0;
     private int lastSentMovePx = -1;
     private int lastSentMovePy = -1;
     private volatile boolean isPointerIdle = false;
 
     // 入力選択状態
-    private boolean isSearchBarSelected = false;
-    private String currentInputBuffer = "";
+    private volatile boolean isSearchBarSelected = false;
+    private volatile String currentInputBuffer = "";
 
     // ドラッグ状態
     private volatile boolean isDragging = false;
@@ -81,16 +90,18 @@ public class ScreenInstance {
     private volatile long lastUpdateTime = System.currentTimeMillis();
 
     // ディスプレイ個別の描画プロパティ（解像度スケール、FPS、JPEG品質）
-    private int fps = 14;
-    private int quality = 75;
-    private double scale = 1.0;
-    // ディスプレイ個別のカーソル倍率（デフォルト 1.0。res と掛け合わされて実効サイズとなる）
-    private double cursorScale = 1.0;
+    private volatile int fps = 60;
+    private volatile int quality = 75;
+    private volatile double scale = 1.0;
+    private volatile double cursorScale = 1.0;
 
-    // 未送信または画像差分のあるタイルインデックスのセット（順序正しく送信するため ConcurrentSkipListSet を採用）
-    private final Set<Integer> dirtyTileIndices = new java.util.concurrent.ConcurrentSkipListSet<>();
-    // 残余タイルを次 Tick/40ms 後に自動フラッシュするための重複スケジュール防止フラグ
-    private final java.util.concurrent.atomic.AtomicBoolean isFlushScheduled = new java.util.concurrent.atomic.AtomicBoolean(false);
+    // ディスプレイ個別の音声プロパティ（Simple Voice Chat 連携用）
+    private volatile int volume = 100;
+    private volatile boolean audioMuted = false;
+    private volatile float audioDistance = 32.0f;
+
+    // 未送信または画像差分のあるタイルインデックスのセット
+    private final Set<Integer> dirtyTileIndices = new ConcurrentSkipListSet<>();
 
     public ScreenInstance(int id, ServerLevel level, BlockPos originWallPos, Direction facing, int widthTiles, int heightTiles) {
         this(id, level, originWallPos, facing, getDefaultRightDir(facing), getDefaultDownDir(facing), widthTiles, heightTiles, 1000000 + (id * 10000));
@@ -111,11 +122,14 @@ public class ScreenInstance {
         this.heightTiles = heightTiles;
         this.baseMapId = baseMapId;
 
-        com.serverbrowser.config.ServerBrowserConfig config = com.serverbrowser.config.ServerBrowserConfig.get();
+        ServerBrowserConfig config = ServerBrowserConfig.get();
         if (config != null) {
             this.fps = config.defaultFps;
             this.quality = config.defaultQuality;
             this.scale = config.defaultScale;
+            this.volume = config.defaultVolume;
+            this.audioDistance = Math.min(config.maxAudioDistance,
+                Math.max(config.defaultAudioDistance, Math.max(widthTiles, heightTiles) * 2.0f));
         }
     }
 
@@ -135,32 +149,32 @@ public class ScreenInstance {
 
     /**
      * 床（UP）または天井（DOWN）の場合、rightDir と downDir に合わせて額縁の回転角(0..3)を取得
-     * ※ Minecraft の地図レンダラーは (rotation % 4) * 2 で 0, 90, 180, 270 度回転するため、
-     * 0: 0度, 1: 90度, 2: 180度, 3: 270度 が正確な値となる。
      */
     public int getFrameRotation() {
         if (facing.getAxis() != Direction.Axis.Y) {
-            return 0; // 垂直な壁面は通常向き（0）
+            return 0;
         }
         if (facing == Direction.DOWN) {
-            // 天井（下向き）ディスプレイ: downDir = forwardDir（奥側が画面下端）
             return switch (downDir) {
-                case NORTH -> 0; // forwardDir = NORTH
-                case EAST  -> 3; // forwardDir = EAST
-                case SOUTH -> 2; // forwardDir = SOUTH
-                case WEST  -> 1; // forwardDir = WEST
+                case NORTH -> 0;
+                case EAST  -> 3;
+                case SOUTH -> 2;
+                case WEST  -> 1;
                 default    -> 0;
             };
         } else {
-            // 床（上向き）ディスプレイ
             return switch (downDir) {
-                case SOUTH -> 0; // forwardDir = NORTH
-                case WEST  -> 1; // forwardDir = EAST
-                case NORTH -> 2; // forwardDir = SOUTH
-                case EAST  -> 3; // forwardDir = WEST
+                case SOUTH -> 0;
+                case WEST  -> 1;
+                case NORTH -> 2;
+                case EAST  -> 3;
                 default    -> 0;
             };
         }
+    }
+
+    public int getViewDistance() {
+        return Math.max(96, Math.max(widthTiles, heightTiles) + 32);
     }
 
     public int getId() { return id; }
@@ -205,18 +219,34 @@ public class ScreenInstance {
     public void setCursorScale(double cursorScale) {
         this.cursorScale = Math.max(0.01, Math.min(100.0, cursorScale));
     }
+
+    public int getVolume() { return volume; }
+    public void setVolume(int volume) { this.volume = Math.max(0, Math.min(200, volume)); }
+    public boolean isAudioMuted() { return audioMuted; }
+    public void setAudioMuted(boolean audioMuted) { this.audioMuted = audioMuted; }
+    public float getAudioDistance() { return audioDistance; }
+    public void setAudioDistance(float audioDistance) { this.audioDistance = Math.max(1.0f, audioDistance); }
+
+    /**
+     * ディスプレイ前面中央のワールド座標を算出（3D 空間オーディオの発信源座標）。
+     */
+    public Vec3 getCenterPosition() {
+        Vec3 originCenter = Vec3.atCenterOf(originWallPos);
+        Vec3 rightVec = rightDir.getUnitVec3();
+        Vec3 downVec = downDir.getUnitVec3();
+        Vec3 normalVec = facing.getUnitVec3();
+        return originCenter
+            .add(rightVec.scale((widthTiles - 1) * 0.5))
+            .add(downVec.scale((heightTiles - 1) * 0.5))
+            .add(normalVec.scale(0.5));
+    }
+
     public double getEffectiveCursorScale() {
-        // 解像度（scale）が下がると、Webページの要素と同じ比率で画面上のカーソルがでかくなる（反比例: cursorScale / scale）
-        // 解像度（scale）が上がると、画面上のカーソルが小さくなる
-        // ユーザー設定の cursorScale（基本 1.0）と掛け合わせて実効倍率を算出
         double safeScale = Math.max(0.001, this.scale);
         double effective = this.cursorScale / safeScale;
         return Math.max(0.05, Math.min(50.0, effective));
     }
 
-    /**
-     * カーソルが重なっている全タイルのインデックス集合を計算（マルチタイル対応）
-     */
     public Set<Integer> getTilesCoveredByCursor(int px, int py) {
         Set<Integer> tiles = new HashSet<>();
         if (px < 0 || py < 0) return tiles;
@@ -238,9 +268,6 @@ public class ScreenInstance {
         return tiles;
     }
 
-    /**
-     * 指定タイルがカーソル矩形と交差しているかを判定
-     */
     private boolean tileOverlapsCursor(int tx, int ty, int px, int py, double s) {
         if (px < 0 || py < 0) return false;
         int curW = (int) Math.ceil(13.0 * s) + 6;
@@ -254,14 +281,10 @@ public class ScreenInstance {
         return (px < tileRight && (px + curW) > tileLeft &&
                 py < tileBottom && (py + curH) > tileTop);
     }
+
     public int getRenderWidth() { return Math.max(16, Math.min(16384, (int) Math.round(getPixelWidth() * scale))); }
     public int getRenderHeight() { return Math.max(16, Math.min(16384, (int) Math.round(getPixelHeight() * scale))); }
 
-    /**
-     * 画面サイズ（解像度スケール res を完全考慮）に最適化された適応型スクロール量
-     * ブラウザ内部の描画解像度（getRenderHeight()）の約 12% を基準とし、
-     * res（scale）が 0.1 でも 2.0 でも常に画面の約 1/8 ページ分スムーズに進む快適なスクロール量を算出！
-     */
     public int getAdaptiveScrollAmount() {
         int renderH = getRenderHeight();
         int amount = (int) Math.round(renderH * 0.12);
@@ -275,14 +298,11 @@ public class ScreenInstance {
             for (int x = 0; x < widthTiles; x++) {
                 BlockPos wallPos = originWallPos.relative(rightDir, x).relative(downDir, y);
 
-                // 壁ブロック（黒コンクリート）を設置
-                level.setBlock(wallPos, Blocks.BLACK_CONCRETE.defaultBlockState(), 3);
+                // 壁ブロック（黒コンクリート）を設置 (26.3: Blocks.CONCRETE.black())
+                level.setBlock(wallPos, Blocks.CONCRETE.black().defaultBlockState(), 3);
                 placedBlocks.add(wallPos);
 
-                // 額縁の配置位置：壁ブロックの前面（facing 方向）
                 BlockPos framePos = wallPos.relative(facing);
-
-                // もし前面に邪魔なブロックがあれば空気にする
                 if (!level.getBlockState(framePos).isAir()) {
                     level.setBlock(framePos, Blocks.AIR.defaultBlockState(), 3);
                 }
@@ -296,10 +316,10 @@ public class ScreenInstance {
 
                 frame.setItem(mapStack, false);
                 frame.setRotation(rotation);
-                frame.setInvisible(true); // 額縁の木枠を透明化（ベゼルレス液晶化）
-                frame.setInvulnerable(true); // 破壊防止
+                frame.setInvisible(true);
+                frame.setPermanentlyInvulnerable(true);
 
-                // 【最重要】剥がれ防止 (Fixed: 1b & dropChance: 0.0f)
+                // 剥がれ防止 (Fixed: 1b & dropChance: 0.0f) - Accessor Mixin 経由で安全かつゼロオーバーヘッド設定
                 setFrameFixedAndUndroppable(frame);
 
                 level.addFreshEntity(frame);
@@ -308,10 +328,6 @@ public class ScreenInstance {
         }
     }
 
-    /**
-     * 画面生成直後に全額縁へ黒色の初期ブランクパケットを即時送信し、
-     * クライアントのメモリキャッシュに残存する過去のサイト画像の誤表示を一瞬たりとも許さない！
-     */
     public void sendInitialBlankScreen(MinecraftServer server) {
         if (server == null) return;
         byte blackColor = MapColorPalette.getNearestColor(0, 0, 0);
@@ -324,6 +340,7 @@ public class ScreenInstance {
             lastTileColors.put(i, blankBytes.clone());
         }
 
+        int viewDist = getViewDistance();
         for (int y = 0; y < heightTiles; y++) {
             for (int x = 0; x < widthTiles; x++) {
                 int tileIndex = y * widthTiles + x;
@@ -339,7 +356,7 @@ public class ScreenInstance {
                 );
 
                 for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-                    if (player.level() == this.level && player.blockPosition().closerThan(this.originWallPos, 64)) {
+                    if (player.level() == this.level && player.blockPosition().closerThan(this.originWallPos, viewDist)) {
                         player.connection.send(packet);
                     }
                 }
@@ -347,21 +364,24 @@ public class ScreenInstance {
         }
     }
 
-    public net.minecraft.world.phys.AABB getScreenBoundingBox() {
+    public AABB getScreenBoundingBox() {
         BlockPos corner1 = originWallPos.relative(facing);
         BlockPos corner2 = originWallPos.relative(rightDir, widthTiles - 1).relative(downDir, heightTiles - 1).relative(facing);
-        return new net.minecraft.world.phys.AABB(corner1).minmax(new net.minecraft.world.phys.AABB(corner2)).inflate(2.0);
+        return new AABB(corner1).minmax(new AABB(corner2)).inflate(2.0);
     }
 
     /**
-     * プレイヤー参加時に呼び出され、ワールドセーブデータからロードされた正規の額縁を安全に再バインド
-     * 重複額縁をアイテム化させずに整理し、二重召喚による額縁ドロップを完全防止！
+     * プレイヤー参加時に呼び出され、ワールドセーブデータからロードされた正規の額縁を安全に再バインド。
+     * 未ロードチャンクのタイルには手を触れず、二重召喚や額縁ドロップを完全防止する。
      */
     public void bindExistingFrames(MinecraftServer server) {
-        net.minecraft.world.phys.AABB box = getScreenBoundingBox();
+        if (!level.isLoaded(originWallPos)) {
+            return;
+        }
+
+        AABB box = getScreenBoundingBox();
         int rotation = getFrameRotation();
 
-        // 画面領域内のすべての額縁を検出
         List<ItemFrame> existingFrames = level.getEntitiesOfClass(ItemFrame.class, box);
 
         frames.clear();
@@ -370,19 +390,21 @@ public class ScreenInstance {
                 BlockPos wallPos = originWallPos.relative(rightDir, x).relative(downDir, y);
                 BlockPos framePos = wallPos.relative(facing);
 
+                if (!level.isLoaded(framePos)) {
+                    continue;
+                }
+
                 int mapIdNum = baseMapId + (y * widthTiles + x);
                 MapId mapId = new MapId(mapIdNum);
                 ItemStack mapStack = new ItemStack(Items.FILLED_MAP);
                 mapStack.set(DataComponents.MAP_ID, mapId);
 
-                // このタイル位置にある既存の額縁を探す
                 ItemFrame chosen = null;
                 for (ItemFrame ef : existingFrames) {
                     if (ef.getDirection() == facing && ef.blockPosition().equals(framePos)) {
                         if (chosen == null) {
                             chosen = ef;
                         } else {
-                            // 重複している余分な額縁はアイテム化させずに即時破棄！
                             ef.setItem(ItemStack.EMPTY, false);
                             ef.discard();
                         }
@@ -390,19 +412,18 @@ public class ScreenInstance {
                 }
 
                 if (chosen == null) {
-                    // ワールドに額縁がまだ存在しない場合のみ新規生成
                     chosen = new ItemFrame(level, framePos, facing);
                     chosen.setItem(mapStack, false);
                     chosen.setRotation(rotation);
                     chosen.setInvisible(true);
-                    chosen.setInvulnerable(true);
+                    chosen.setPermanentlyInvulnerable(true);
                     setFrameFixedAndUndroppable(chosen);
                     level.addFreshEntity(chosen);
                 } else {
                     chosen.setItem(mapStack, false);
                     chosen.setRotation(rotation);
                     chosen.setInvisible(true);
-                    chosen.setInvulnerable(true);
+                    chosen.setPermanentlyInvulnerable(true);
                     setFrameFixedAndUndroppable(chosen);
                 }
 
@@ -410,9 +431,8 @@ public class ScreenInstance {
             }
         }
 
-        // 周囲に万が一ドロップしてしまった浮遊アイテム（額縁や地図）を完全クリア
-        List<net.minecraft.world.entity.item.ItemEntity> items = level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, box);
-        for (net.minecraft.world.entity.item.ItemEntity item : items) {
+        List<ItemEntity> items = level.getEntitiesOfClass(ItemEntity.class, box);
+        for (ItemEntity item : items) {
             ItemStack stack = item.getItem();
             if (stack.is(Items.ITEM_FRAME) || stack.is(Items.GLOW_ITEM_FRAME) || stack.is(Items.FILLED_MAP) || stack.is(Items.MAP)) {
                 item.discard();
@@ -424,8 +444,6 @@ public class ScreenInstance {
      * ワールド再開時の初期登録
      */
     public void rebindOrRebuildScreen() {
-        level.getChunk(originWallPos);
-
         placedBlocks.clear();
         lastTileColors.clear();
 
@@ -434,32 +452,22 @@ public class ScreenInstance {
                 BlockPos wallPos = originWallPos.relative(rightDir, x).relative(downDir, y);
                 placedBlocks.add(wallPos);
 
-                // 壁ブロックの存在を保証（すでに黒コンクリートなら再設置せずブロック更新を抑制）
-                if (!level.getBlockState(wallPos).is(Blocks.BLACK_CONCRETE)) {
-                    level.setBlock(wallPos, Blocks.BLACK_CONCRETE.defaultBlockState(), 2);
+                if (level.isLoaded(wallPos) && !level.getBlockState(wallPos).is(Blocks.CONCRETE.black())) {
+                    level.setBlock(wallPos, Blocks.CONCRETE.black().defaultBlockState(), 2);
                 }
             }
         }
     }
 
     private void setFrameFixedAndUndroppable(ItemFrame frame) {
-        try {
-            Field fixedField = ItemFrame.class.getDeclaredField("fixed");
-            fixedField.setAccessible(true);
-            fixedField.setBoolean(frame, true);
-
-            Field dropChanceField = ItemFrame.class.getDeclaredField("dropChance");
-            dropChanceField.setAccessible(true);
-            dropChanceField.setFloat(frame, 0.0f);
-        } catch (Exception e) {
-            LOGGER.warn("Failed to set fixed property via reflection: {}", e.getMessage());
-        }
+        ItemFrameAccessor accessor = (ItemFrameAccessor) frame;
+        accessor.serverbrowser$setFixed(true);
+        accessor.serverbrowser$setDropChance(0.0f);
     }
 
     public void destroyScreen() {
-        net.minecraft.world.phys.AABB box = getScreenBoundingBox();
+        AABB box = getScreenBoundingBox();
 
-        // 1. 登録済み額縁のアイテムクリアと消去
         for (ItemFrame frame : frames) {
             if (frame != null && !frame.isRemoved()) {
                 frame.setItem(ItemStack.EMPTY, false);
@@ -468,7 +476,6 @@ public class ScreenInstance {
         }
         frames.clear();
 
-        // 2. 画面領域内のすべての ItemFrame（重複含む）をアイテム化させずに完全破棄
         List<ItemFrame> existingFrames = level.getEntitiesOfClass(ItemFrame.class, box);
         for (ItemFrame ef : existingFrames) {
             if (ef.getDirection() == facing) {
@@ -477,15 +484,13 @@ public class ScreenInstance {
             }
         }
 
-        // 3. 壁ブロックを空気にする（フラグ 2: クライアント同期のみ、近傍更新なしで不要な連鎖ドロップを防止）
         for (BlockPos pos : placedBlocks) {
             level.setBlock(pos, Blocks.AIR.defaultBlockState(), 2);
         }
         placedBlocks.clear();
 
-        // 4. 周囲にドロップしてしまった ItemEntity（額縁や地図）を完全消去
-        List<net.minecraft.world.entity.item.ItemEntity> items = level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, box);
-        for (net.minecraft.world.entity.item.ItemEntity item : items) {
+        List<ItemEntity> items = level.getEntitiesOfClass(ItemEntity.class, box);
+        for (ItemEntity item : items) {
             ItemStack stack = item.getItem();
             if (stack.is(Items.ITEM_FRAME) || stack.is(Items.GLOW_ITEM_FRAME) || stack.is(Items.FILLED_MAP) || stack.is(Items.MAP)) {
                 item.discard();
@@ -494,14 +499,18 @@ public class ScreenInstance {
 
         lastTileColors.clear();
         dirtyTileIndices.clear();
-        baseImage = null;
+        synchronized (imageLock) {
+            baseImage = null;
+            doubleBufferA = null;
+            doubleBufferB = null;
+        }
     }
 
     /**
-     * フルスクリーン動画等で送られてくる画像のアスペクト比・解像度を画面全体のタイル領域（widthTiles*128 x heightTiles*128）に
-     * 完全に自動フィット・中央配置させ、左上への偏りや下端・右端の欠落を 100% 解消する。
+     * 画像を画面全体のタイル解像度 (widthTiles*128 x heightTiles*128) にフィット・中央配置。
+     * 呼び出し元で imageLock を保持している前提。
      */
-    private BufferedImage normalizeImage(BufferedImage src) {
+    private BufferedImage normalizeImageLocked(BufferedImage src) {
         if (src == null) return null;
         int targetW = getPixelWidth();
         int targetH = getPixelHeight();
@@ -524,26 +533,22 @@ public class ScreenInstance {
         }
         g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_SPEED);
 
-        double srcAspect = (double) src.getWidth() / src.getHeight();
-        double targetAspect = (double) targetW / targetH;
+        double srcAspect = (double) src.getWidth() / Math.max(1, src.getHeight());
+        double targetAspect = (double) targetW / Math.max(1, targetH);
 
         int drawW = targetW;
         int drawH = targetH;
         int drawX = 0;
         int drawY = 0;
 
-        // アスペクト比が異なる場合は中央配置（センタリング）
         if (Math.abs(srcAspect - targetAspect) > 0.01) {
-            // アスペクト比が異なる場合、余白が黒になるよう確実にクリア
             g2.setColor(Color.BLACK);
             g2.fillRect(0, 0, targetW, targetH);
 
             if (srcAspect > targetAspect) {
-                // ソースの方が横長: 上下中央配置
                 drawH = Math.max(1, (int) Math.round(targetW / srcAspect));
                 drawY = (targetH - drawH) / 2;
             } else {
-                // ソースの方が縦長: 左右中央配置
                 drawW = Math.max(1, (int) Math.round(targetH * srcAspect));
                 drawX = (targetW - drawW) / 2;
             }
@@ -562,13 +567,6 @@ public class ScreenInstance {
         updateDisplayFromAsync(fullImage, server, forceRefresh);
     }
 
-    /**
-     * 高速非同期ストリーミング（Screencast / LiveUpdate）用の画面更新
-     * 重い画像切り出し・パレット減色・タイル差分・パケット生成をワーカースレッドで 100% 完了させ、
-     * Minecraft サーバーのメインスレッド（Tick）を 0.01ms もブロックしない極限最適化アーキテクチャ。
-     * バジェット制御によりクライアントのテクスチャ更新（OpenGL）を安全に保ちつつ、
-     * 未送信タイルが残った場合は自動で次Tick/40ms後にフラッシュを継続し、静止画でも全画面を 100% 確実に表示する。
-     */
     public void updateDisplayFromAsync(BufferedImage fullImage, MinecraftServer server) {
         updateDisplayFromAsync(fullImage, server, false);
     }
@@ -576,8 +574,7 @@ public class ScreenInstance {
     public void updateDisplayFromAsync(BufferedImage fullImage, MinecraftServer server, boolean forceRefresh) {
         if (fullImage == null || server == null) return;
 
-        // 超大型スクリーンにも対応したプレイヤー近接判定（不在時は省エネ）
-        int checkDist = Math.max(96, Math.max(widthTiles, heightTiles) + 32);
+        int checkDist = getViewDistance();
         boolean hasNearbyPlayer = false;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             if (player.level() == this.level && player.blockPosition().closerThan(this.originWallPos, checkDist)) {
@@ -585,42 +582,38 @@ public class ScreenInstance {
                 break;
             }
         }
-        if (!hasNearbyPlayer) return;
+        if (!hasNearbyPlayer && this.baseImage != null) return;
 
         if (forceRefresh) {
             this.forceRefreshNext = true;
         }
 
-        // フルスクリーン動画等で送られてきた解像度が画面と異なる場合、画面全体（全タイル）にぴったり高品質フィット
-        BufferedImage normalizedImage = normalizeImage(fullImage);
-        BufferedImage oldImage = this.baseImage;
-        this.baseImage = normalizedImage;
-        this.lastUpdateTime = System.currentTimeMillis();
+        synchronized (imageLock) {
+            BufferedImage normalizedImage = normalizeImageLocked(fullImage);
+            BufferedImage oldImage = this.baseImage;
+            this.baseImage = normalizedImage;
+            this.lastUpdateTime = System.currentTimeMillis();
 
-        final int totalTiles = widthTiles * heightTiles;
-
-        // 前フレームとの差分判定（または初期未送信タイル）を検知して dirtyTileIndices に登録
-        for (int i = 0; i < totalTiles; i++) {
-            int tx = i % widthTiles;
-            int ty = i / widthTiles;
-            if (forceRefresh || oldImage == null || oldImage == normalizedImage || !lastTileColors.containsKey(i) || isTileDirty(oldImage, normalizedImage, tx, ty)) {
-                dirtyTileIndices.add(i);
+            final int totalTiles = widthTiles * heightTiles;
+            for (int i = 0; i < totalTiles; i++) {
+                int tx = i % widthTiles;
+                int ty = i / widthTiles;
+                if (forceRefresh || oldImage == null || oldImage == normalizedImage || !lastTileColors.containsKey(i) || isTileDirty(oldImage, normalizedImage, tx, ty)) {
+                    dirtyTileIndices.add(i);
+                }
             }
         }
 
-        // 変化した全タイル（上端から下端まで）を即時フラッシュ
-        flushDirtyTiles(server);
+        if (hasNearbyPlayer) {
+            flushDirtyTiles(server);
+        }
     }
 
-    /**
-     * 未送信・変更タイルのフラッシュ送信
-     * 動画再生時でも画面下部まで100%確実に全画面を描き切るため、
-     * 変化した全タイル（dirtyタイル）をフレーム内で最下部まで一括送信する。
-     */
     public void flushDirtyTiles(MinecraftServer server) {
-        if (server == null || baseImage == null) return;
+        BufferedImage snapshot = this.baseImage;
+        if (server == null || snapshot == null) return;
 
-        int checkDist = Math.max(96, Math.max(widthTiles, heightTiles) + 32);
+        int checkDist = getViewDistance();
         boolean hasNearbyPlayer = false;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             if (player.level() == this.level && player.blockPosition().closerThan(this.originWallPos, checkDist)) {
@@ -632,23 +625,22 @@ public class ScreenInstance {
 
         List<ClientboundMapItemDataPacket> packetsToSend = new ArrayList<>();
 
-        // 1. 最優先: マウスポインターがある全タイル（視線・操作レスポンスを 0 遅延で保証）
-        Set<Integer> covered = (!isPointerIdle && pointerX >= 0 && pointerY >= 0)
-            ? getTilesCoveredByCursor(pointerX, pointerY)
+        int px = this.pointerX;
+        int py = this.pointerY;
+        Set<Integer> covered = (!isPointerIdle && px >= 0 && py >= 0)
+            ? getTilesCoveredByCursor(px, py)
             : Collections.emptySet();
 
         for (int ptrIdx : covered) {
             int tx = ptrIdx % widthTiles;
             int ty = ptrIdx / widthTiles;
-            ClientboundMapItemDataPacket ptrPacket = generateTilePacket(tx, ty, true);
+            ClientboundMapItemDataPacket ptrPacket = generateTilePacket(snapshot, tx, ty, true);
             if (ptrPacket != null) {
                 packetsToSend.add(ptrPacket);
             }
             dirtyTileIndices.remove(ptrIdx);
         }
 
-        // 2. 変化したすべてのタイル（上段から最下段まで）を1回で余すことなくすべてパケット生成！
-        // 途中で打ち切らないため、動画再生時でも画面下部まで100%完全に更新される！
         Iterator<Integer> it = dirtyTileIndices.iterator();
         while (it.hasNext()) {
             int currentTile = it.next();
@@ -659,13 +651,12 @@ public class ScreenInstance {
             int tx = currentTile % widthTiles;
             int ty = currentTile / widthTiles;
 
-            ClientboundMapItemDataPacket packet = generateTilePacket(tx, ty, false);
+            ClientboundMapItemDataPacket packet = generateTilePacket(snapshot, tx, ty, false);
             if (packet != null) {
                 packetsToSend.add(packet);
             }
         }
 
-        // 3. 生成済みパケットをプレイヤーへ送信（メインスレッドでは Netty キューに積むだけ）
         if (!packetsToSend.isEmpty()) {
             server.execute(() -> {
                 for (ServerPlayer player : server.getPlayerList().getPlayers()) {
@@ -685,9 +676,6 @@ public class ScreenInstance {
         return lastUpdateTime;
     }
 
-    /**
-     * 指定タイル領域 (128x128) の画像が前フレームから変化しているかを極限高速サンプリング判定
-     */
     private boolean isTileDirty(BufferedImage oldImg, BufferedImage newImg, int tx, int ty) {
         int sx = tx * 128;
         int sy = ty * 128;
@@ -695,14 +683,11 @@ public class ScreenInstance {
         int h = Math.min(128, Math.min(oldImg.getHeight() - sy, newImg.getHeight() - sy));
         if (w <= 0 || h <= 0) return true;
 
-        // ダイレクトバッファアクセスによる 10 倍高速なピクセル差分検知（getRGB のオーバーヘッド完全排除）
-        // サンプリングステップを 4px 飛び（+= 4）にして、小さなフォントやアイコンの変化も漏らさず検知しつつ CPU 負荷を 75% 削減
-        if ((oldImg.getType() == BufferedImage.TYPE_INT_RGB || oldImg.getType() == BufferedImage.TYPE_INT_ARGB)
-                && (newImg.getType() == BufferedImage.TYPE_INT_RGB || newImg.getType() == BufferedImage.TYPE_INT_ARGB)) {
-            int[] oldData = ((java.awt.image.DataBufferInt) oldImg.getRaster().getDataBuffer()).getData();
-            int[] newData = ((java.awt.image.DataBufferInt) newImg.getRaster().getDataBuffer()).getData();
-            int oldScan = oldImg.getWidth();
-            int newScan = newImg.getWidth();
+        if (isDirectIntBuffer(oldImg) && isDirectIntBuffer(newImg)) {
+            int[] oldData = ((DataBufferInt) oldImg.getRaster().getDataBuffer()).getData();
+            int[] newData = ((DataBufferInt) newImg.getRaster().getDataBuffer()).getData();
+            int oldScan = ((SinglePixelPackedSampleModel) oldImg.getRaster().getSampleModel()).getScanlineStride();
+            int newScan = ((SinglePixelPackedSampleModel) newImg.getRaster().getSampleModel()).getScanlineStride();
             for (int y = 0; y < h; y += 2) {
                 int oldRow = (sy + y) * oldScan + sx;
                 int newRow = (sy + y) * newScan + sx;
@@ -715,7 +700,6 @@ public class ScreenInstance {
             return false;
         }
 
-        // フォールバック
         for (int y = 0; y < h; y += 2) {
             for (int x = 0; x < w; x += 2) {
                 if (oldImg.getRGB(sx + x, sy + y) != newImg.getRGB(sx + x, sy + y)) {
@@ -726,24 +710,24 @@ public class ScreenInstance {
         return false;
     }
 
-    /**
-     * サイトの画面が更新されたかを高速判定（ダイレクトバッファサンプリング）
-     */
     public boolean isImageDifferent(BufferedImage newImg) {
-        if (baseImage == null || newImg == null) return true;
-        if (baseImage.getWidth() != newImg.getWidth() || baseImage.getHeight() != newImg.getHeight()) return true;
+        BufferedImage current = this.baseImage;
+        if (current == null || newImg == null) return true;
+        if (current.getWidth() != newImg.getWidth() || current.getHeight() != newImg.getHeight()) return true;
 
         int w = newImg.getWidth();
         int h = newImg.getHeight();
 
-        if ((baseImage.getType() == BufferedImage.TYPE_INT_RGB || baseImage.getType() == BufferedImage.TYPE_INT_ARGB)
-                && (newImg.getType() == BufferedImage.TYPE_INT_RGB || newImg.getType() == BufferedImage.TYPE_INT_ARGB)) {
-            int[] baseData = ((java.awt.image.DataBufferInt) baseImage.getRaster().getDataBuffer()).getData();
-            int[] newData = ((java.awt.image.DataBufferInt) newImg.getRaster().getDataBuffer()).getData();
+        if (isDirectIntBuffer(current) && isDirectIntBuffer(newImg)) {
+            int[] baseData = ((DataBufferInt) current.getRaster().getDataBuffer()).getData();
+            int[] newData = ((DataBufferInt) newImg.getRaster().getDataBuffer()).getData();
+            int baseScan = ((SinglePixelPackedSampleModel) current.getRaster().getSampleModel()).getScanlineStride();
+            int newScan = ((SinglePixelPackedSampleModel) newImg.getRaster().getSampleModel()).getScanlineStride();
             for (int y = 0; y < h; y += 4) {
-                int row = y * w;
+                int baseRow = y * baseScan;
+                int newRow = y * newScan;
                 for (int x = 0; x < w; x += 4) {
-                    if (baseData[row + x] != newData[row + x]) {
+                    if (baseData[baseRow + x] != newData[newRow + x]) {
                         return true;
                     }
                 }
@@ -753,7 +737,7 @@ public class ScreenInstance {
 
         for (int y = 0; y < h; y += 4) {
             for (int x = 0; x < w; x += 4) {
-                if (baseImage.getRGB(x, y) != newImg.getRGB(x, y)) {
+                if (current.getRGB(x, y) != newImg.getRGB(x, y)) {
                     return true;
                 }
             }
@@ -761,24 +745,35 @@ public class ScreenInstance {
         return false;
     }
 
+    private static boolean isDirectIntBuffer(BufferedImage img) {
+        if (img.getType() != BufferedImage.TYPE_INT_RGB && img.getType() != BufferedImage.TYPE_INT_ARGB) {
+            return false;
+        }
+        var raster = img.getRaster();
+        return raster.getDataBuffer() instanceof DataBufferInt db
+            && db.getOffset() == 0
+            && raster.getSampleModel() instanceof SinglePixelPackedSampleModel
+            && raster.getSampleModelTranslateX() == 0
+            && raster.getSampleModelTranslateY() == 0;
+    }
+
     /**
      * 視線 Raycast によるポインター位置の計算
-     * @return 画面と視線が交差している場合 true
      */
     public boolean updatePointerFromPlayer(ServerPlayer player, MinecraftServer server) {
+        if (player == null || player.level() != this.level) {
+            return false;
+        }
+
         Vec3 eyePos = player.getEyePosition();
         Vec3 viewVec = player.getViewVector(1.0f);
 
-        // スクリーンの左上表面の中心座標
-        // 額縁の厚み（壁から約0.03〜0.0625）
         double surfaceOffset = 0.0625;
         Vec3 normal = facing.getUnitVec3();
         Vec3 originTopLeft = Vec3.atLowerCornerOf(originWallPos)
             .add(0.5, 0.5, 0.5)
             .add(normal.scale(0.5 + surfaceOffset));
 
-        // 平面方程式: (P - originTopLeft) ・ normal = 0
-        // 直線: eyePos + t * viewVec
         double denom = viewVec.dot(normal);
         if (Math.abs(denom) < 1e-5) {
             clearPointer(server);
@@ -786,22 +781,21 @@ public class ScreenInstance {
         }
 
         double t = originTopLeft.subtract(eyePos).dot(normal) / denom;
-        double maxDist = com.serverbrowser.config.ServerBrowserConfig.get().maxInteractionDistance;
+        double maxDist = ServerBrowserConfig.get().maxInteractionDistance;
         if (maxDist <= 0) maxDist = 48.0;
-        if (t <= 0 || t > maxDist) { // リモコン動作可能距離（デフォルト48ブロック）外の場合はポインター非表示
+        if (t <= 0 || t > maxDist) {
             clearPointer(server);
             return false;
         }
 
         Vec3 hitPos = eyePos.add(viewVec.scale(t));
 
-        // originTopLeft から hitPos への相対ベクトル
         Vec3 diff = hitPos.subtract(originTopLeft);
         Vec3 rightVec = rightDir.getUnitVec3();
         Vec3 downVec = downDir.getUnitVec3();
 
-        double u = diff.dot(rightVec) + 0.5; // [0, widthTiles]
-        double v = diff.dot(downVec) + 0.5;  // [0, heightTiles]
+        double u = diff.dot(rightVec) + 0.5;
+        double v = diff.dot(downVec) + 0.5;
 
         if (u >= 0 && u <= widthTiles && v >= 0 && v <= heightTiles) {
             int newPx = (int) (u * 128);
@@ -812,7 +806,6 @@ public class ScreenInstance {
 
             long now = System.currentTimeMillis();
 
-            // ドラッグ中は常にリアルタイム追従（アイドル化させない）
             if (isDragging) {
                 isPointerIdle = false;
                 lastPointerMoveTime = now;
@@ -824,19 +817,16 @@ public class ScreenInstance {
                 return true;
             }
 
-            // プレイヤー視線の微小な揺れ（デッドゾーン <= 3ピクセル）を判定
             int dx = Math.abs(newPx - lastSentMovePx);
             int dy = Math.abs(newPy - lastSentMovePy);
 
             if (dx > 3 || dy > 3 || lastSentMovePx < 0 || lastSentMovePy < 0) {
-                // プレイヤーが意図して視線を動かした！
                 lastPointerMoveTime = now;
                 lastSentMovePx = newPx;
                 lastSentMovePy = newPy;
 
                 boolean wasIdle = isPointerIdle;
                 if (isPointerIdle) {
-                    // アイドル（オートハイド）から即時復帰！
                     isPointerIdle = false;
                 }
 
@@ -844,13 +834,9 @@ public class ScreenInstance {
                     updatePointerPosition(newPx, newPy, server);
                 }
             } else {
-                // 視線が静止中（動画やサイトをじっと見ている状態）
                 if (!isPointerIdle && lastPointerMoveTime > 0 && (now - lastPointerMoveTime >= 1500)) {
-                    // 1.5秒間静止したため、スマート・アイドル（オートハイド）を発動！
                     isPointerIdle = true;
-                    // ブラウザエンジンへアンホバー（画面外座標）を送信し、YouTube等のコントロールバーを自動非表示にする
                     DisplayManager.getInstance().dispatchMouseMove(this.id, -100, -100);
-                    // 画面上のポインタータイルからポインターを消去して動画だけをクリア表示
                     if (baseImage != null) {
                         for (int tileIdx : lastCoveredTiles) {
                             int tx = tileIdx % widthTiles;
@@ -876,7 +862,6 @@ public class ScreenInstance {
         this.lastPointerTileX = newPx / 128;
         this.lastPointerTileY = newPy / 128;
 
-        // ブラウザエンジンへマウス移動イベント（ドラッグ中ならドラッグ移動、通常ならホバー）を送信！
         if (isDragging) {
             DisplayManager.getInstance().dispatchMouseDrag(this.id, newPx, newPy);
         } else {
@@ -887,7 +872,6 @@ public class ScreenInstance {
 
         Set<Integer> newCovered = getTilesCoveredByCursor(newPx, newPy);
 
-        // 1. カーソルが去った古いタイル（再送してカーソルを消去）
         for (int oldIdx : lastCoveredTiles) {
             if (!newCovered.contains(oldIdx)) {
                 int tx = oldIdx % widthTiles;
@@ -898,7 +882,6 @@ public class ScreenInstance {
             }
         }
 
-        // 2. カーソルが存在する新しいタイル（カーソルを描画して送信）
         for (int newIdx : newCovered) {
             int tx = newIdx % widthTiles;
             int ty = newIdx / widthTiles;
@@ -913,14 +896,18 @@ public class ScreenInstance {
 
     public void refreshPointerTile(MinecraftServer server) {
         wakePointer();
-        if (pointerX >= 0 && pointerY >= 0) {
-            Set<Integer> covered = getTilesCoveredByCursor(pointerX, pointerY);
-            for (int tileIdx : covered) {
-                lastTileColors.remove(tileIdx); // キャッシュ強制削除で差分スキップをバイパスし確実に再送
+        int px = this.pointerX;
+        int py = this.pointerY;
+        if (px >= 0 && py >= 0) {
+            Set<Integer> covered = getTilesCoveredByCursor(px, py);
+            Set<Integer> toRefresh = new HashSet<>(lastCoveredTiles);
+            toRefresh.addAll(covered);
+            for (int tileIdx : toRefresh) {
+                lastTileColors.remove(tileIdx);
                 int tx = tileIdx % widthTiles;
                 int ty = tileIdx / widthTiles;
                 if (tx >= 0 && tx < widthTiles && ty >= 0 && ty < heightTiles) {
-                    sendTile(tx, ty, server, true);
+                    sendTile(tx, ty, server, covered.contains(tileIdx));
                 }
             }
             lastCoveredTiles.clear();
@@ -928,9 +915,6 @@ public class ScreenInstance {
         }
     }
 
-    /**
-     * 解像度変更時やリセット時に全タイルの色キャッシュとポインター記録をクリアし強制再送を準備
-     */
     public void clearTileCache() {
         this.lastTileColors.clear();
         this.lastCoveredTiles.clear();
@@ -961,7 +945,6 @@ public class ScreenInstance {
             this.lastPointerMoveTime = 0;
             this.isPointerIdle = false;
 
-            // 画面外へマウス移動イベントを送信してホバーを解除！
             DisplayManager.getInstance().dispatchMouseMove(this.id, -100, -100);
 
             if (baseImage != null) {
@@ -978,9 +961,11 @@ public class ScreenInstance {
     }
 
     private void sendTile(int tx, int ty, MinecraftServer server, boolean drawPointer) {
-        ClientboundMapItemDataPacket packet = generateTilePacket(tx, ty, drawPointer);
-        if (packet != null && server != null) {
-            int checkDist = Math.max(96, Math.max(widthTiles, heightTiles) + 32);
+        BufferedImage snapshot = this.baseImage;
+        if (snapshot == null || server == null) return;
+        ClientboundMapItemDataPacket packet = generateTilePacket(snapshot, tx, ty, drawPointer);
+        if (packet != null) {
+            int checkDist = getViewDistance();
             for (ServerPlayer player : server.getPlayerList().getPlayers()) {
                 if (player.level() == this.level && player.blockPosition().closerThan(this.originWallPos, checkDist)) {
                     player.connection.send(packet);
@@ -989,8 +974,8 @@ public class ScreenInstance {
         }
     }
 
-    private ClientboundMapItemDataPacket generateTilePacket(int tx, int ty, boolean drawPointer) {
-        if (baseImage == null) return null;
+    private ClientboundMapItemDataPacket generateTilePacket(BufferedImage img, int tx, int ty, boolean drawPointer) {
+        if (img == null) return null;
 
         int sx = tx * 128;
         int sy = ty * 128;
@@ -999,8 +984,8 @@ public class ScreenInstance {
         Graphics2D g = tileImage.createGraphics();
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
 
-        int subW = Math.min(128, Math.max(0, baseImage.getWidth() - sx));
-        int subH = Math.min(128, Math.max(0, baseImage.getHeight() - sy));
+        int subW = Math.min(128, Math.max(0, img.getWidth() - sx));
+        int subH = Math.min(128, Math.max(0, img.getHeight() - sy));
 
         if (subW < 128 || subH < 128) {
             g.setColor(Color.BLACK);
@@ -1008,28 +993,26 @@ public class ScreenInstance {
         }
 
         if (subW > 0 && subH > 0) {
-            // getSubimage による不要なヒープアロケーションを完全撤廃（GCゼロアロケーション描画）
-            g.drawImage(baseImage, 0, 0, subW, subH, sx, sy, sx + subW, sy + subH, null);
+            g.drawImage(img, 0, 0, subW, subH, sx, sy, sx + subW, sy + subH, null);
         }
 
-        // 入力選択中のハイライト表示
         if (isSearchBarSelected) {
-            // 検索バーがあるタイル（上部 y: 16〜50）にフォーカス枠を描画
             int searchBoxGlobalY = 16;
             int searchBoxGlobalH = 34;
             int boxTileTop = searchBoxGlobalY - sy;
             if (boxTileTop + searchBoxGlobalH > 0 && boxTileTop < 128) {
-                g.setColor(new Color(66, 133, 244, 180)); // Googleブルーのアクティブ枠
+                g.setColor(new Color(66, 133, 244, 180));
                 g.drawRoundRect(2, Math.max(2, boxTileTop), 124, Math.min(searchBoxGlobalH, 124), 8, 8);
             }
         }
 
-        // ポインター（マウスクリック矢印 / カーソル）の描画（マルチタイル対応）
-        if (drawPointer && pointerX >= 0 && pointerY >= 0) {
+        int px = this.pointerX;
+        int py = this.pointerY;
+        if (drawPointer && px >= 0 && py >= 0) {
             double effectiveScale = getEffectiveCursorScale();
-            if (tileOverlapsCursor(tx, ty, pointerX, pointerY, effectiveScale)) {
-                int localPx = pointerX - sx;
-                int localPy = pointerY - sy;
+            if (tileOverlapsCursor(tx, ty, px, py, effectiveScale)) {
+                int localPx = px - sx;
+                int localPy = py - sy;
                 drawMouseCursor(g, localPx, localPy, effectiveScale);
             }
         }
@@ -1040,8 +1023,6 @@ public class ScreenInstance {
         int tileIndex = ty * widthTiles + tx;
         int mapIdNum = baseMapId + tileIndex;
 
-        // クライアントに実際に送信された色配列を正確に追跡
-        // ポインターあり・なしに関わらず、送信した内容と同一ならスキップし、変化があれば確実に送信する
         byte[] prevColors = lastTileColors.get(tileIndex);
         if (!forceRefreshNext && prevColors != null && Arrays.equals(prevColors, colors)) {
             return null;
@@ -1059,7 +1040,6 @@ public class ScreenInstance {
         );
     }
 
-    // 標準的なWindows/Webポインター矢印の完全な幾何学比率 (7頂点)
     private static final double[] ARROW_X = { 0.0, 0.0, 4.0, 7.0, 10.0, 7.0, 12.0 };
     private static final double[] ARROW_Y = { 0.0, 16.0, 12.0, 19.0, 18.0, 11.0, 11.0 };
 
@@ -1069,52 +1049,49 @@ public class ScreenInstance {
 
         double s = Math.max(0.1, effectiveScale);
 
-        java.awt.geom.Path2D.Double path = new java.awt.geom.Path2D.Double();
+        Path2D.Double path = new Path2D.Double();
         path.moveTo(x + ARROW_X[0] * s, y + ARROW_Y[0] * s);
         for (int i = 1; i < ARROW_X.length; i++) {
             path.lineTo(x + ARROW_X[i] * s, y + ARROW_Y[i] * s);
         }
         path.closePath();
 
-        // 1. 外側の黒枠線（Stroke）を描画（スケールに応じた太さでくっきり視認）
         float strokeWidth = (float) Math.max(2.0, Math.min(8.0, 2.0 * Math.sqrt(s)));
         g.setColor(Color.BLACK);
-        g.setStroke(new java.awt.BasicStroke(strokeWidth, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+        g.setStroke(new BasicStroke(strokeWidth, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
         g.draw(path);
 
-        // 2. 内側を塗りつぶし（通常は清潔な白、ドラッグ中は鮮やかなゴールド/黄色）
         g.setColor(isDragging ? new Color(255, 215, 0) : Color.WHITE);
         g.fill(path);
 
-        // レンダリングヒントを元に戻す
         if (oldAntialias != null) {
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, oldAntialias);
         }
     }
 
     public void resendToPlayer(ServerPlayer player) {
-        if (baseImage == null && lastTileColors.isEmpty()) return;
+        BufferedImage snapshot = this.baseImage;
+        if (snapshot == null && lastTileColors.isEmpty()) return;
 
         for (int ty = 0; ty < heightTiles; ty++) {
             for (int tx = 0; tx < widthTiles; tx++) {
                 int tileIndex = ty * widthTiles + tx;
                 byte[] colors = lastTileColors.get(tileIndex);
 
-                // キャッシュがない場合のみフォールバック描画
                 if (colors == null) {
-                    if (baseImage == null) continue;
+                    if (snapshot == null) continue;
                     int sx = tx * 128;
                     int sy = ty * 128;
                     BufferedImage tileImage = REUSABLE_TILE_IMAGE.get();
-                    var g = tileImage.createGraphics();
-                    int subW = Math.min(128, Math.max(0, baseImage.getWidth() - sx));
-                    int subH = Math.min(128, Math.max(0, baseImage.getHeight() - sy));
+                    Graphics2D g = tileImage.createGraphics();
+                    int subW = Math.min(128, Math.max(0, snapshot.getWidth() - sx));
+                    int subH = Math.min(128, Math.max(0, snapshot.getHeight() - sy));
                     if (subW < 128 || subH < 128) {
                         g.setColor(Color.BLACK);
                         g.fillRect(0, 0, 128, 128);
                     }
                     if (subW > 0 && subH > 0) {
-                        g.drawImage(baseImage, 0, 0, subW, subH, sx, sy, sx + subW, sy + subH, null);
+                        g.drawImage(snapshot, 0, 0, subW, subH, sx, sy, sx + subW, sy + subH, null);
                     }
                     g.dispose();
                     colors = MapColorPalette.convertImageToMapBytes(tileImage);

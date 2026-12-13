@@ -1,11 +1,21 @@
 package com.serverbrowser.engine;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.serverbrowser.audio.AudioBridge;
+import com.serverbrowser.audio.PcmRingBuffer;
+import com.serverbrowser.config.ServerBrowserConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
-import java.io.*;
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
@@ -18,16 +28,16 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 常駐型 マルチタブ Chrome DevTools Protocol (CDP) エンジン
- * 1 つのバックグラウンド Chrome プロセス上で、
- * ディスプレイごとに独立したタブ（Page WebSocket）を生成・管理し、
- * ディスプレイ同士の干渉を 100% ゼロにする最高峰のブラウザエンジン。
+ * 常駐型 マルチプロセス Chrome DevTools Protocol (CDP) エンジン
+ * ディスプレイごとに独立した Chromium プロフィールと専用タブプロセスを維持し、
+ * Cookie / ログインセッション / localStorage 等をディスプレイ単位で永続化・完全隔離する。
  */
 public class CdpBrowserEngine implements IBrowserEngine {
     private static final Logger LOGGER = LoggerFactory.getLogger(CdpBrowserEngine.class);
@@ -40,26 +50,47 @@ public class CdpBrowserEngine implements IBrowserEngine {
     private final String executablePath;
     private final String engineName;
 
-    private int activePort = 0;
-    private Process process;
-    private Path tempProfileDir;
-    private boolean browserStarted = false;
+    private final AtomicBoolean shutdownHookRegistered = new AtomicBoolean(false);
 
-    // ブラウザ制御用 WebSocket（独立 BrowserContext 管理用）
-    private WebSocket browserControlWs = null;
-    private final AtomicInteger browserMsgId = new AtomicInteger(1000);
-    private final Map<Integer, CompletableFuture<String>> browserPendingResponses = new ConcurrentHashMap<>();
-    private final StringBuilder browserMsgBuffer = new StringBuilder();
+    // 共有 HttpClient（タブ生成ごとのスレッド・ソケットプール増殖を防止）
+    private volatile HttpClient sharedHttpClient = HttpClient.newHttpClient();
 
-    // スクリーンIDごとの独立したタブセッション（干渉ゼロ化）
+    private volatile Path profilesRootDir;
+    private volatile boolean stopping = false;
+    private final AtomicLong lifecycleGeneration = new AtomicLong(0);
+
+    // スクリーンIDごとの独立した Chromium インスタンス / タブセッション / 同期ロック / 削除タスク
+    private final Map<Integer, ScreenBrowser> screenBrowsers = new ConcurrentHashMap<>();
     private final Map<Integer, TabSession> screenTabs = new ConcurrentHashMap<>();
-    // 新しく開かれた子タブと親スクリーンIDの追跡用（子タブの targetId -> 親 screenId）
-    private final Map<String, Integer> pendingNewTabOpeners = new ConcurrentHashMap<>();
-    private final ExecutorService screencastExecutor = Executors.newFixedThreadPool(4);
-    private BiConsumer<Integer, BufferedImage> globalFrameConsumer;
+    private final Map<Integer, Object> screenLocks = new ConcurrentHashMap<>();
+    private final Map<Integer, CompletableFuture<Void>> pendingCleanups = new ConcurrentHashMap<>();
+    private final ExecutorService screencastExecutor = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "ServerBrowser-Screencast");
+        t.setDaemon(true);
+        return t;
+    });
+    private volatile BiConsumer<Integer, BufferedImage> globalFrameConsumer;
+    private volatile BiConsumer<Integer, short[]> globalAudioConsumer;
 
     public void setGlobalFrameConsumer(BiConsumer<Integer, BufferedImage> consumer) {
         this.globalFrameConsumer = consumer;
+    }
+
+    public void setGlobalAudioConsumer(BiConsumer<Integer, short[]> consumer) {
+        this.globalAudioConsumer = consumer;
+    }
+
+    public void setScreenAudioEnabled(int screenId, boolean enabled) {
+        TabSession session = screenTabs.get(screenId);
+        if (session != null) {
+            session.setAudioCaptureEnabled(enabled);
+        }
+    }
+
+    public void setAllScreensAudioEnabled(boolean enabled) {
+        for (TabSession session : screenTabs.values()) {
+            session.setAudioCaptureEnabled(enabled);
+        }
     }
 
     public boolean isScreencastActive(int screenId) {
@@ -79,28 +110,28 @@ public class CdpBrowserEngine implements IBrowserEngine {
 
     public static CdpBrowserEngine findAndCreate() {
         // 1. Check custom path from server config
-        String customPath = com.serverbrowser.config.ServerBrowserConfig.get().customChromePath;
+        String customPath = ServerBrowserConfig.get().customChromePath;
         if (customPath != null && !customPath.trim().isEmpty()) {
             File customFile = new File(customPath.trim());
             if (customFile.exists() && customFile.canExecute()) {
                 LOGGER.info("[ServerBrowser] Using custom browser executable: {}", customPath);
-                return new CdpBrowserEngine(customPath, "Custom Chromium (CDP)");
+                return new CdpBrowserEngine(customPath.trim(), "Custom Chromium (CDP)");
             } else {
                 LOGGER.warn("[ServerBrowser] Custom browser path not found or not executable: {}", customPath);
             }
         }
 
+        String localAppData = System.getenv("LOCALAPPDATA");
+
         // 2. Known default OS paths (Windows, Linux, macOS)
-        String[] candidates = {
+        List<String> candidates = new ArrayList<>(List.of(
             // Windows
             "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
             "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
             "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
             "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-            System.getenv("LOCALAPPDATA") + "\\Google\\Chrome\\Application\\chrome.exe",
-            System.getenv("LOCALAPPDATA") + "\\Microsoft\\Edge\\Application\\msedge.exe",
             "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
-            // Linux (Ubuntu, Debian, RHEL, CentOS, Fedora, Arch, Alpine)
+            // Linux
             "/usr/bin/google-chrome",
             "/usr/bin/google-chrome-stable",
             "/usr/bin/chromium",
@@ -113,15 +144,20 @@ public class CdpBrowserEngine implements IBrowserEngine {
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
             "/Applications/Chromium.app/Contents/MacOS/Chromium"
-        };
+        ));
+        if (localAppData != null && !localAppData.isEmpty()) {
+            candidates.add(4, localAppData + "\\Google\\Chrome\\Application\\chrome.exe");
+            candidates.add(5, localAppData + "\\Microsoft\\Edge\\Application\\msedge.exe");
+        }
 
         for (String path : candidates) {
             if (path != null) {
                 File file = new File(path);
                 if (file.exists() && file.canExecute()) {
-                    String name = path.toLowerCase().contains("chrome") ? "Google Chrome (CDP)" :
-                                 path.toLowerCase().contains("edge") ? "Microsoft Edge (CDP)" :
-                                 path.toLowerCase().contains("brave") ? "Brave Browser (CDP)" : "Chromium (CDP)";
+                    String lower = path.toLowerCase(Locale.ROOT);
+                    String name = lower.contains("chrome") ? "Google Chrome (CDP)" :
+                                 lower.contains("edge") ? "Microsoft Edge (CDP)" :
+                                 lower.contains("brave") ? "Brave Browser (CDP)" : "Chromium (CDP)";
                     LOGGER.info("[ServerBrowser] Detected Chromium browser for CDP: {} ({})", path, name);
                     return new CdpBrowserEngine(path, name);
                 }
@@ -129,13 +165,13 @@ public class CdpBrowserEngine implements IBrowserEngine {
         }
 
         // 3. Fallback: Search PATH on Linux/macOS via 'which'
-        String os = System.getProperty("os.name", "").toLowerCase();
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         if (!os.contains("win")) {
             String[] binNames = { "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser" };
             for (String bin : binNames) {
                 try {
                     Process p = new ProcessBuilder("which", bin).start();
-                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                         String line = reader.readLine();
                         if (line != null && !line.trim().isEmpty()) {
                             File f = new File(line.trim());
@@ -145,6 +181,7 @@ public class CdpBrowserEngine implements IBrowserEngine {
                             }
                         }
                     }
+                    p.waitFor(2, TimeUnit.SECONDS);
                 } catch (Exception ignored) {}
             }
         }
@@ -153,395 +190,564 @@ public class CdpBrowserEngine implements IBrowserEngine {
         return null;
     }
 
-    public synchronized void ensureBrowserStarted() throws Exception {
-        if (browserStarted && process != null && process.isAlive() && activePort > 0) {
-            return;
-        }
-
-        stop(); // クリーンアップ
-
-        tempProfileDir = Files.createTempDirectory("mc_chrome_cdp_profile_");
-
-        List<String> command = new ArrayList<>();
-        command.add(executablePath);
-        command.add("--headless=new");
-        // GPU ハードウェアアクセラレーション有効化（動画デコード・レンダリングの CPU 負荷を 90% 削減）
-        command.add("--enable-gpu-rasterization");
-        command.add("--enable-zero-copy");
-        command.add("--ignore-gpu-blocklist");
-        command.add("--no-sandbox");
-        command.add("--no-first-run");
-        command.add("--no-default-browser-check");
-        command.add("--disable-extensions");
-        command.add("--disable-component-extensions-with-background-pages");
-        command.add("--disable-default-apps");
-        command.add("--autoplay-policy=no-user-gesture-required"); // 動画の自動再生を許可
-        command.add("--mute-audio");
-        command.add("--disable-background-networking");
-        command.add("--disable-dev-shm-usage"); // 大容量ページ・動画でのクラッシュ防止
-        command.add("--disable-background-timer-throttling"); // バックグラウンドでの描画遅延・間引き防止
-        command.add("--disable-backgrounding-occluded-windows");
-        command.add("--disable-renderer-backgrounding");
-        command.add("--force-color-profile=srgb");
-        command.add("--window-size=3840,2160");
-
-        // 【最強ボット検出回避 (Stealth Mode)】「私はロボットではありません」を完全根絶！
-        command.add("--disable-blink-features=AutomationControlled"); // navigator.webdriver = false に偽装
-        command.add("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-        command.add("--lang=ja-JP");
-
-        command.add("--remote-debugging-port=0"); // OS 自動空きポート割り当て
-        command.add("--incognito"); // 【プライバシー保護】シークレットモードで動作（ディスクへの個人情報・セッション保存を遮断）
-        command.add("--user-data-dir=" + tempProfileDir.toAbsolutePath());
-        command.add("about:blank");
-
-        ProcessBuilder pb = new ProcessBuilder(command);
-        pb.redirectErrorStream(true);
-        process = pb.start();
-
-        // JVM 終了時の安全なプロセス回収シャットダウンフック
-        Runtime.getRuntime().addShutdownHook(new Thread(this::stop, "CDP-ShutdownHook"));
-
-        // DevToolsActivePort からポート番号を読み取り
-        Path portFile = tempProfileDir.resolve("DevToolsActivePort");
-        long start = System.currentTimeMillis();
-        while (System.currentTimeMillis() - start < 5000) {
-            if (Files.exists(portFile)) {
-                try {
-                    List<String> lines = Files.readAllLines(portFile);
-                    if (!lines.isEmpty() && !lines.get(0).trim().isEmpty()) {
-                        activePort = Integer.parseInt(lines.get(0).trim());
-                        LOGGER.info("Detected dynamic CDP port: {}", activePort);
-                        break;
-                    }
-                } catch (Exception ignored) {}
-            }
-            Thread.sleep(150);
-        }
-
-        if (activePort <= 0) {
-            throw new RuntimeException("Failed to detect DevToolsActivePort after 5s");
-        }
-
-        browserStarted = true;
+    public void setProfilesRootDir(Path profilesRootDir) {
+        this.profilesRootDir = profilesRootDir;
     }
 
-    private synchronized void ensureBrowserControlConnected() throws Exception {
-        if (browserControlWs != null) return;
-        ensureBrowserStarted();
+    public Path getProfileDir(int screenId) {
+        Path root = this.profilesRootDir;
+        return root != null ? root.resolve("screen_" + screenId) : null;
+    }
 
-        URL versionUrl = URI.create("http://127.0.0.1:" + activePort + "/json/version").toURL();
-        HttpURLConnection conn = (HttpURLConnection) versionUrl.openConnection();
+    public void awaitPendingCleanup(int screenId) {
+        CompletableFuture<Void> cleanup = pendingCleanups.get(screenId);
+        if (cleanup != null && !cleanup.isDone()) {
+            try {
+                cleanup.get(5, TimeUnit.SECONDS);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private static String httpGet(String urlStr) throws Exception {
+        URL url = URI.create(urlStr).toURL();
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setConnectTimeout(3000);
         conn.setReadTimeout(3000);
-
-        String browserWsUrl = null;
         try (BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
             StringBuilder sb = new StringBuilder();
             String line;
-            while ((line = r.readLine()) != null) sb.append(line);
-            Matcher m = Pattern.compile("\"webSocketDebuggerUrl\":\\s*\"(ws://[^\"]+)\"").matcher(sb.toString());
-            if (m.find()) {
-                browserWsUrl = m.group(1);
+            while ((line = r.readLine()) != null) {
+                sb.append(line);
+            }
+            return sb.toString();
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private record TargetEndpoint(String targetId, String wsUrl) {}
+
+    /**
+     * ディスプレイ 1 台に対応する独立した Chromium プロセスと専用プロフィール。
+     */
+    private final class ScreenBrowser {
+        private final int screenId;
+        private final Path profileDir;
+        private final boolean persistent;
+
+        private volatile int activePort = 0;
+        private volatile Process process;
+        private volatile WebSocket browserControlWs;
+        private final Object browserSendLock = new Object();
+        private CompletableFuture<WebSocket> browserSendChain = CompletableFuture.completedFuture(null);
+        private final AtomicInteger browserMsgId = new AtomicInteger(1000);
+        private final Map<Integer, CompletableFuture<String>> browserPendingResponses = new ConcurrentHashMap<>();
+        private final StringBuilder browserMsgBuffer = new StringBuilder();
+
+        ScreenBrowser(int screenId, Path profileDir, boolean persistent) {
+            this.screenId = screenId;
+            this.profileDir = profileDir;
+            this.persistent = persistent;
+        }
+
+        boolean isAlive() {
+            Process proc = this.process;
+            return proc != null && proc.isAlive() && this.activePort > 0 && this.browserControlWs != null;
+        }
+
+        void start() throws Exception {
+            try {
+                if (this.persistent) {
+                    Files.createDirectories(this.profileDir);
+                }
+                Path portFile = this.profileDir.resolve("DevToolsActivePort");
+                // 前回終了時の古い DevToolsActivePort を誤読しないよう起動前に必ず削除
+                Files.deleteIfExists(portFile);
+
+                boolean stealth = ServerBrowserConfig.get().enableStealthMode;
+                List<String> command = new ArrayList<>();
+                command.add(executablePath);
+                command.add("--headless=new");
+                command.add("--enable-gpu-rasterization");
+                command.add("--enable-zero-copy");
+                command.add("--ignore-gpu-blocklist");
+                command.add("--no-sandbox");
+                command.add("--no-first-run");
+                command.add("--no-default-browser-check");
+                command.add("--disable-extensions");
+                command.add("--disable-component-extensions-with-background-pages");
+                command.add("--disable-default-apps");
+                command.add("--autoplay-policy=no-user-gesture-required");
+                command.add("--mute-audio");
+                command.add("--disable-background-networking");
+                command.add("--disable-dev-shm-usage");
+                command.add("--disable-background-timer-throttling");
+                command.add("--disable-backgrounding-occluded-windows");
+                command.add("--disable-renderer-backgrounding");
+                command.add("--force-color-profile=srgb");
+                command.add("--window-size=3840,2160");
+                command.add("--disable-session-crashed-bubble");
+
+                if (stealth) {
+                    command.add("--disable-blink-features=AutomationControlled");
+                    command.add("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
+                }
+                command.add("--lang=ja-JP");
+                command.add("--remote-debugging-port=0");
+                if (!this.persistent) {
+                    command.add("--incognito");
+                }
+                command.add("--user-data-dir=" + this.profileDir.toAbsolutePath());
+                command.add("about:blank");
+
+                ProcessBuilder pb = new ProcessBuilder(command);
+                pb.redirectErrorStream(true);
+                pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                this.process = pb.start();
+
+                if (shutdownHookRegistered.compareAndSet(false, true)) {
+                    Runtime.getRuntime().addShutdownHook(new Thread(CdpBrowserEngine.this::stop, "CDP-ShutdownHook"));
+                }
+
+                long start = System.currentTimeMillis();
+                while (System.currentTimeMillis() - start < 8000) {
+                    if (!this.process.isAlive()) {
+                        throw new RuntimeException("Chromium process exited prematurely with code " + this.process.exitValue());
+                    }
+                    if (Files.exists(portFile)) {
+                        try {
+                            List<String> lines = Files.readAllLines(portFile, StandardCharsets.UTF_8);
+                            if (!lines.isEmpty() && !lines.get(0).trim().isEmpty()) {
+                                this.activePort = Integer.parseInt(lines.get(0).trim());
+                                LOGGER.info("Detected dynamic CDP port for screen #{}: {} (persistent={})",
+                                    this.screenId, this.activePort, this.persistent);
+                                break;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    Thread.sleep(100);
+                }
+
+                if (this.activePort <= 0) {
+                    throw new RuntimeException("Failed to detect DevToolsActivePort after 8s for screen #" + this.screenId);
+                }
+
+                connectBrowserControl();
+            } catch (Exception e) {
+                stop(false);
+                throw e;
             }
         }
 
-        if (browserWsUrl == null) {
-            LOGGER.warn("webSocketDebuggerUrl not found in /json/version");
-            return;
+        private void connectBrowserControl() throws Exception {
+            String browserWsUrl = null;
+            Exception lastErr = null;
+            for (int attempt = 0; attempt < 5; attempt++) {
+                try {
+                    String versionJson = httpGet("http://127.0.0.1:" + this.activePort + "/json/version");
+                    JsonObject obj = JsonParser.parseString(versionJson).getAsJsonObject();
+                    if (obj.has("webSocketDebuggerUrl") && !obj.get("webSocketDebuggerUrl").isJsonNull()) {
+                        browserWsUrl = obj.get("webSocketDebuggerUrl").getAsString();
+                        break;
+                    }
+                } catch (Exception e) {
+                    lastErr = e;
+                }
+                Thread.sleep(100);
+            }
+
+            if (browserWsUrl == null || browserWsUrl.isEmpty()) {
+                throw new RuntimeException("webSocketDebuggerUrl not found in /json/version for screen #" + this.screenId, lastErr);
+            }
+
+            this.browserMsgBuffer.setLength(0);
+            synchronized (this.browserSendLock) {
+                this.browserSendChain = CompletableFuture.completedFuture(null);
+            }
+
+            this.browserControlWs = sharedHttpClient.newWebSocketBuilder()
+                .buildAsync(URI.create(browserWsUrl), new WebSocket.Listener() {
+                    @Override
+                    public void onOpen(WebSocket ws) {
+                        ws.request(1);
+                    }
+
+                    @Override
+                    public CompletionStage<?> onText(WebSocket ws, CharSequence data, boolean last) {
+                        browserMsgBuffer.append(data);
+                        if (last) {
+                            String full = browserMsgBuffer.toString();
+                            browserMsgBuffer.setLength(0);
+                            Integer responseId = extractRootResponseId(full);
+                            if (responseId != null) {
+                                CompletableFuture<String> f = browserPendingResponses.remove(responseId);
+                                if (f != null) f.complete(full);
+                            } else if (full.contains("\"method\":")) {
+                                handleBrowserControlEvent(full);
+                            }
+                        }
+                        ws.request(1);
+                        return null;
+                    }
+
+                    @Override
+                    public CompletionStage<?> onClose(WebSocket ws, int statusCode, String reason) {
+                        browserControlWs = null;
+                        cancelPendingBrowserResponses();
+                        return null;
+                    }
+
+                    @Override
+                    public void onError(WebSocket ws, Throwable error) {
+                        browserControlWs = null;
+                        cancelPendingBrowserResponses();
+                    }
+                }).get(5, TimeUnit.SECONDS);
+
+            LOGGER.info("Connected to Chromium Browser Control WebSocket for screen #{}: {}", this.screenId, browserWsUrl);
+            sendBrowserCommand("Target.setDiscoverTargets", Map.of("discover", true)).get(3, TimeUnit.SECONDS);
         }
 
-        HttpClient client = HttpClient.newHttpClient();
-        browserControlWs = client.newWebSocketBuilder()
-            .buildAsync(URI.create(browserWsUrl), new WebSocket.Listener() {
-                @Override
-                public CompletionStage<?> onText(WebSocket ws, CharSequence data, boolean last) {
-                    browserMsgBuffer.append(data);
-                    if (last) {
-                        String full = browserMsgBuffer.toString();
-                        browserMsgBuffer.setLength(0);
-                        Matcher m = Pattern.compile("\"id\":\\s*(\\d+)").matcher(full);
-                        if (m.find()) {
-                            int id = Integer.parseInt(m.group(1));
-                            CompletableFuture<String> f = browserPendingResponses.remove(id);
-                            if (f != null) f.complete(full);
+        private void cancelPendingBrowserResponses() {
+            for (CompletableFuture<String> f : browserPendingResponses.values()) {
+                f.cancel(true);
+            }
+            browserPendingResponses.clear();
+        }
+
+        CompletableFuture<String> sendBrowserCommand(String method, Map<String, Object> params) {
+            int id = browserMsgId.getAndIncrement();
+            CompletableFuture<String> future = new CompletableFuture<>();
+            browserPendingResponses.put(id, future);
+            String payload = buildCommandJson(id, method, params);
+
+            WebSocket ws = this.browserControlWs;
+            if (ws == null) {
+                browserPendingResponses.remove(id);
+                future.completeExceptionally(new IllegalStateException("Browser control WebSocket is not connected for screen #" + this.screenId));
+                return future;
+            }
+
+            synchronized (browserSendLock) {
+                browserSendChain = browserSendChain.handle((ignored, err) -> null)
+                    .thenCompose(ignored -> {
+                        WebSocket current = browserControlWs;
+                        if (current == null) {
+                            browserPendingResponses.remove(id);
+                            future.completeExceptionally(new IllegalStateException("Browser control WebSocket closed for screen #" + screenId));
+                            return CompletableFuture.completedFuture(null);
                         }
-                        if (full.contains("\"method\":")) {
-                            handleBrowserControlEvent(full);
+                        return current.sendText(payload, true).whenComplete((sentWs, sendErr) -> {
+                            if (sendErr != null) {
+                                browserPendingResponses.remove(id);
+                                future.completeExceptionally(sendErr);
+                            }
+                        });
+                    });
+            }
+
+            return future;
+        }
+
+        TargetEndpoint acquirePageTarget(int renderW, int renderH) throws Exception {
+            List<TargetEndpoint> pages = new ArrayList<>();
+            for (int attempt = 0; attempt < 10; attempt++) {
+                pages.clear();
+                try {
+                    String listJson = httpGet("http://127.0.0.1:" + this.activePort + "/json/list");
+                    JsonElement parsed = JsonParser.parseString(listJson);
+                    if (parsed.isJsonArray()) {
+                        JsonArray arr = parsed.getAsJsonArray();
+                        for (JsonElement elem : arr) {
+                            if (!elem.isJsonObject()) continue;
+                            JsonObject obj = elem.getAsJsonObject();
+                            String type = obj.has("type") && !obj.get("type").isJsonNull() ? obj.get("type").getAsString() : "";
+                            String tid = obj.has("id") && !obj.get("id").isJsonNull() ? obj.get("id").getAsString() : "";
+                            String wsUrl = obj.has("webSocketDebuggerUrl") && !obj.get("webSocketDebuggerUrl").isJsonNull()
+                                ? obj.get("webSocketDebuggerUrl").getAsString() : "";
+                            if ("page".equalsIgnoreCase(type) && !tid.isEmpty() && !wsUrl.isEmpty()) {
+                                pages.add(new TargetEndpoint(tid, wsUrl));
+                            }
                         }
                     }
-                    ws.request(1);
-                    return null;
-                }
+                } catch (Exception ignored) {}
 
-                @Override
-                public CompletionStage<?> onClose(WebSocket ws, int statusCode, String reason) {
-                    browserControlWs = null;
-                    return null;
-                }
-
-                @Override
-                public void onError(WebSocket ws, Throwable error) {
-                    browserControlWs = null;
-                }
-            }).get(5, TimeUnit.SECONDS);
-
-        LOGGER.info("Connected to Chromium Browser Control WebSocket: {}", browserWsUrl);
-
-        // 新しいタブ/ウィンドウ生成を全自動傍受するための Target ディスカバリーを即時有効化
-        sendBrowserCommand("Target.setDiscoverTargets", Map.of("discover", true));
-    }
-
-    private void handleBrowserControlEvent(String json) {
-        try {
-            if (json.contains("\"Target.targetCreated\"") || json.contains("\"Target.targetInfoChanged\"")) {
-                handleTargetEvent(json);
-            } else if (json.contains("\"Target.targetDestroyed\"")) {
-                Matcher m = Pattern.compile("\"targetId\":\\s*\"([^\"]+)\"").matcher(json);
-                if (m.find()) {
-                    pendingNewTabOpeners.remove(m.group(1));
-                }
-            }
-        } catch (Exception e) {
-            LOGGER.debug("Error handling browser control event: {}", e.getMessage());
-        }
-    }
-
-    private void handleTargetEvent(String json) {
-        Matcher tidMatcher = Pattern.compile("\"targetId\":\\s*\"([^\"]+)\"").matcher(json);
-        if (!tidMatcher.find()) return;
-        String newTargetId = tidMatcher.group(1);
-
-        String type = "";
-        Matcher typeMatcher = Pattern.compile("\"type\":\\s*\"([^\"]+)\"").matcher(json);
-        if (typeMatcher.find()) {
-            type = typeMatcher.group(1);
-        }
-        if (!"page".equalsIgnoreCase(type)) {
-            return;
-        }
-
-        String browserContextId = null;
-        Matcher bcMatcher = Pattern.compile("\"browserContextId\":\\s*\"([^\"]+)\"").matcher(json);
-        if (bcMatcher.find()) {
-            browserContextId = bcMatcher.group(1);
-        }
-
-        String openerId = null;
-        Matcher opMatcher = Pattern.compile("\"openerId\":\\s*\"([^\"]+)\"").matcher(json);
-        if (opMatcher.find()) {
-            openerId = opMatcher.group(1);
-        }
-
-        String url = null;
-        Matcher urlMatcher = Pattern.compile("\"url\":\\s*\"([^\"]+)\"").matcher(json);
-        if (urlMatcher.find()) {
-            url = urlMatcher.group(1).replace("\\/", "/");
-        }
-
-        // 既存のメインセッションそのもののターゲット変更なら除外
-        for (TabSession session : screenTabs.values()) {
-            if (newTargetId.equals(session.getTargetId())) {
-                return;
-            }
-        }
-
-        // 親スクリーンを特定（openerId または browserContextId から正確に判定）
-        Integer parentScreenId = pendingNewTabOpeners.get(newTargetId);
-        if (parentScreenId == null) {
-            for (TabSession session : screenTabs.values()) {
-                if ((openerId != null && openerId.equals(session.getTargetId())) ||
-                    (browserContextId != null && browserContextId.equals(session.getBrowserContextId()))) {
-                    parentScreenId = session.getScreenId();
-                    pendingNewTabOpeners.put(newTargetId, parentScreenId);
+                if (!pages.isEmpty()) {
                     break;
                 }
+                Thread.sleep(100);
+            }
+
+            if (!pages.isEmpty()) {
+                for (int i = 1; i < pages.size(); i++) {
+                    sendBrowserCommand("Target.closeTarget", Map.of("targetId", pages.get(i).targetId()));
+                }
+                return pages.get(0);
+            }
+
+            String targetRes = sendBrowserCommand("Target.createTarget", Map.of(
+                "url", "about:blank",
+                "width", Math.max(128, renderW),
+                "height", Math.max(128, renderH)
+            )).get(3, TimeUnit.SECONDS);
+
+            JsonObject obj = JsonParser.parseString(targetRes).getAsJsonObject();
+            JsonObject result = obj.has("result") && obj.get("result").isJsonObject()
+                ? obj.getAsJsonObject("result") : null;
+            String targetId = (result != null && result.has("targetId") && !result.get("targetId").isJsonNull())
+                ? result.get("targetId").getAsString() : null;
+            if (targetId == null || targetId.isEmpty()) {
+                throw new RuntimeException("Failed to acquire page target for screen #" + this.screenId + ": " + targetRes);
+            }
+            return new TargetEndpoint(targetId, "ws://127.0.0.1:" + this.activePort + "/devtools/page/" + targetId);
+        }
+
+        private void handleBrowserControlEvent(String json) {
+            try {
+                if (json.contains("\"Target.targetCreated\"") || json.contains("\"Target.targetInfoChanged\"")) {
+                    handleTargetEvent(json);
+                }
+            } catch (Exception e) {
+                LOGGER.debug("Error handling browser control event for screen #{}: {}", this.screenId, e.getMessage());
             }
         }
 
-        if (parentScreenId != null) {
-            TabSession parentSession = screenTabs.get(parentScreenId);
-            if (parentSession != null && url != null && !url.isEmpty() && !url.equals("about:blank")) {
-                LOGGER.info("[ServerBrowser] Intercepted new tab from screen #{}: url={}, closing new target {}", parentScreenId, url, newTargetId);
-                pendingNewTabOpeners.remove(newTargetId);
+        private void handleTargetEvent(String json) {
+            JsonElement parsed = JsonParser.parseString(json);
+            if (!parsed.isJsonObject()) return;
+            JsonObject root = parsed.getAsJsonObject();
+            if (!root.has("params") || !root.get("params").isJsonObject()) return;
+            JsonObject params = root.getAsJsonObject("params");
+            if (!params.has("targetInfo") || !params.get("targetInfo").isJsonObject()) return;
+            JsonObject info = params.getAsJsonObject("targetInfo");
 
-                final String targetUrl = url;
-                final int sid = parentScreenId;
+            String type = info.has("type") && !info.get("type").isJsonNull() ? info.get("type").getAsString() : "";
+            if (!"page".equalsIgnoreCase(type)) return;
 
-                // 新しく開かれた余分なターゲットを閉じる
+            String newTargetId = info.has("targetId") && !info.get("targetId").isJsonNull() ? info.get("targetId").getAsString() : "";
+            if (newTargetId.isEmpty()) return;
+
+            TabSession parentSession = screenTabs.get(this.screenId);
+            if (parentSession == null || newTargetId.equals(parentSession.getTargetId())) {
+                return;
+            }
+
+            String url = info.has("url") && !info.get("url").isJsonNull() ? info.get("url").getAsString() : null;
+            if (url != null && !url.isEmpty() && !"about:blank".equals(url)) {
                 sendBrowserCommand("Target.closeTarget", Map.of("targetId", newTargetId));
-
-                // 親スクリーンのタブ内でその URL に遷移！
+                if (ServerBrowserConfig.get().isDomainBlocked(url)) {
+                    return;
+                }
+                LOGGER.info("[ServerBrowser] Intercepted new tab from screen #{}: url={}, closing new target {}",
+                    this.screenId, url, newTargetId);
+                final String targetUrl = url;
                 CompletableFuture.runAsync(() -> {
                     try {
                         parentSession.navigateAndCapture(targetUrl, parentSession.getCurrentWidth(), parentSession.getCurrentHeight());
                     } catch (Exception e) {
-                        LOGGER.warn("Failed to navigate parent session for screen #{}: {}", sid, e.getMessage());
+                        LOGGER.warn("Failed to navigate parent session for screen #{}: {}", this.screenId, e.getMessage());
                     }
                 });
             }
         }
-    }
 
-    public synchronized CompletableFuture<String> sendBrowserCommand(String method, Map<String, Object> params) {
-        try {
-            ensureBrowserControlConnected();
-        } catch (Exception e) {
-            CompletableFuture<String> f = new CompletableFuture<>();
-            f.completeExceptionally(e);
-            return f;
-        }
+        void stop(boolean deleteProfileDir) {
+            WebSocket ws = this.browserControlWs;
+            Process proc = this.process;
 
-        int id = browserMsgId.getAndIncrement();
-        CompletableFuture<String> future = new CompletableFuture<>();
-        browserPendingResponses.put(id, future);
-
-        StringBuilder json = new StringBuilder();
-        json.append("{\"id\":").append(id).append(",\"method\":\"").append(method).append("\"");
-        if (params != null && !params.isEmpty()) {
-            json.append(",\"params\":{");
-            boolean first = true;
-            for (Map.Entry<String, Object> entry : params.entrySet()) {
-                if (!first) json.append(",");
-                json.append("\"").append(entry.getKey()).append("\":");
-                Object val = entry.getValue();
-                if (val instanceof String s) {
-                    json.append("\"").append(escapeJson(s)).append("\"");
-                } else if (val instanceof Number || val instanceof Boolean) {
-                    json.append(val);
-                } else {
-                    json.append("\"").append(escapeJson(String.valueOf(val))).append("\"");
-                }
-                first = false;
+            if (proc != null && proc.isAlive() && ws != null) {
+                try {
+                    sendBrowserCommand("Browser.close", Map.of()).get(1500, TimeUnit.MILLISECONDS);
+                } catch (Exception ignored) {}
             }
-            json.append("}");
-        }
-        json.append("}");
 
-        if (browserControlWs != null) {
-            browserControlWs.sendText(json.toString(), true);
-        } else {
-            future.completeExceptionally(new IllegalStateException("Browser control WebSocket is not connected"));
-        }
+            this.browserControlWs = null;
+            if (ws != null) {
+                try {
+                    ws.sendClose(WebSocket.NORMAL_CLOSURE, "Stopping").get(500, TimeUnit.MILLISECONDS);
+                } catch (Exception ignored) {}
+            }
+            cancelPendingBrowserResponses();
 
-        return future;
+            if (proc != null) {
+                try {
+                    if (!proc.waitFor(3000, TimeUnit.MILLISECONDS)) {
+                        proc.destroy();
+                        if (!proc.waitFor(1000, TimeUnit.MILLISECONDS)) {
+                            proc.destroyForcibly();
+                            proc.waitFor(1000, TimeUnit.MILLISECONDS);
+                        }
+                    }
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    proc.destroyForcibly();
+                }
+                this.process = null;
+            }
+            this.activePort = 0;
+
+            if ((deleteProfileDir || !this.persistent) && this.profileDir != null) {
+                deleteDirWithRetry(this.profileDir);
+            }
+        }
     }
 
     /**
-     * スクリーン専用のタブセッションを取得（ディスプレイごとの独立 BrowserContext / 専用メモリ空間）
+     * スクリーン専用のタブセッションを取得（ディスプレイごとの独立 Chromium プロセス・専用プロフィール）
      */
-    public synchronized TabSession getOrCreateSession(int screenId, String initialUrl, int width, int height) throws Exception {
-        return getOrCreateSession(screenId, initialUrl, width, height, 75, 14, 1.0);
+    public TabSession getOrCreateSession(int screenId, String initialUrl, int width, int height) throws Exception {
+        ServerBrowserConfig config = ServerBrowserConfig.get();
+        return getOrCreateSession(screenId, initialUrl, width, height, config.defaultQuality, config.defaultFps, config.defaultScale);
     }
 
-    public synchronized TabSession getOrCreateSession(int screenId, String initialUrl, int width, int height, int quality, int fps, double scale) throws Exception {
-        ensureBrowserStarted();
+    public TabSession getOrCreateSession(int screenId, String initialUrl, int width, int height, int quality, int fps, double scale) throws Exception {
+        return getOrCreateSessionInternal(screenId, initialUrl, width, height, quality, fps, scale, true);
+    }
 
-        TabSession session = screenTabs.get(screenId);
-        if (session != null && session.isAlive()) {
-            return session;
+    private TabSession getOrCreateSessionInternal(
+            int screenId,
+            String initialUrl,
+            int width,
+            int height,
+            int quality,
+            int fps,
+            double scale,
+            boolean navigateAfterConnect) throws Exception {
+        if (this.stopping) {
+            throw new IllegalStateException("CdpBrowserEngine is stopping");
+        }
+        awaitPendingCleanup(screenId);
+        if (this.stopping) {
+            throw new IllegalStateException("CdpBrowserEngine is stopping");
         }
 
-        if (session != null) {
-            session.close();
-            screenTabs.remove(screenId);
-        }
-
+        Object lock = screenLocks.computeIfAbsent(screenId, k -> new Object());
         String targetUrl = (initialUrl != null && !initialUrl.isEmpty()) ? formatUrl(initialUrl) : "https://www.google.com";
+        double safeScale = Math.max(0.001, scale);
+        int renderW = Math.max(16, Math.min(16384, (int) Math.round(width * safeScale)));
+        int renderH = Math.max(16, Math.min(16384, (int) Math.round(height * safeScale)));
 
-        String browserContextId = null;
-        String targetId = null;
-        String wsUrl = null;
+        synchronized (lock) {
+            if (this.stopping) {
+                throw new IllegalStateException("CdpBrowserEngine is stopping");
+            }
+            long gen = lifecycleGeneration.get();
 
-        int renderW = Math.max(16, Math.min(16384, (int) Math.round(width * Math.max(0.01, scale))));
-        int renderH = Math.max(16, Math.min(16384, (int) Math.round(height * Math.max(0.01, scale))));
-
-        // 【独立メモリ空間】各ディスプレイ専用の新しい BrowserContext を作成
-        // ディスプレイごとに Cookie・LocalStorage・Session が完全に分離され、リロードしてもデータは保持！
-        try {
-            String ctxRes = sendBrowserCommand("Target.createBrowserContext", Map.of()).get(3, TimeUnit.SECONDS);
-            Matcher cm = Pattern.compile("\"browserContextId\":\\s*\"([^\"]+)\"").matcher(ctxRes);
-            if (cm.find()) {
-                browserContextId = cm.group(1);
+            TabSession existingSession = screenTabs.get(screenId);
+            ScreenBrowser existingBrowser = screenBrowsers.get(screenId);
+            if (existingSession != null && existingSession.isAlive() && existingBrowser != null && existingBrowser.isAlive()) {
+                return existingSession;
             }
 
-            if (browserContextId != null) {
-                Map<String, Object> targetParams = new HashMap<>();
-                targetParams.put("url", targetUrl);
-                targetParams.put("browserContextId", browserContextId);
-                targetParams.put("width", Math.max(128, renderW));
-                targetParams.put("height", Math.max(128, renderH));
+            if (existingSession != null) {
+                screenTabs.remove(screenId, existingSession);
+                existingSession.close();
+            }
 
-                String targetRes = sendBrowserCommand("Target.createTarget", targetParams).get(3, TimeUnit.SECONDS);
-                Matcher tm = Pattern.compile("\"targetId\":\\s*\"([^\"]+)\"").matcher(targetRes);
-                if (tm.find()) {
-                    targetId = tm.group(1);
-                    wsUrl = "ws://127.0.0.1:" + activePort + "/devtools/page/" + targetId;
+            ScreenBrowser browser = existingBrowser;
+            if (browser == null || !browser.isAlive()) {
+                if (browser != null) {
+                    screenBrowsers.remove(screenId, browser);
+                    browser.stop(false);
+                }
+                Path root = this.profilesRootDir;
+                boolean persistent = ServerBrowserConfig.get().persistBrowserData && root != null;
+                Path profileDir = persistent
+                    ? root.resolve("screen_" + screenId)
+                    : Files.createTempDirectory("mc_chrome_cdp_screen_" + screenId + "_");
+                browser = new ScreenBrowser(screenId, profileDir, persistent);
+                browser.start();
+                screenBrowsers.put(screenId, browser);
+                if (this.stopping || lifecycleGeneration.get() != gen) {
+                    screenBrowsers.remove(screenId, browser);
+                    browser.stop(false);
+                    throw new IllegalStateException("CdpBrowserEngine stopped during launch");
                 }
             }
-        } catch (Exception e) {
-            LOGGER.warn("Target.createBrowserContext failed for screen #{}, fallback to /json/new: {}", screenId, e.getMessage());
-        }
 
-        // フォールバック: PUT /json/new
-        if (wsUrl == null) {
-            String createEndpoint = "http://127.0.0.1:" + activePort + "/json/new?" + java.net.URLEncoder.encode(targetUrl, java.nio.charset.StandardCharsets.UTF_8);
-            URL url = URI.create(createEndpoint).toURL();
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("PUT");
-            conn.setConnectTimeout(3000);
-            conn.setReadTimeout(3000);
+            TargetEndpoint endpoint = browser.acquirePageTarget(renderW, renderH);
+            LOGGER.info("Created isolated session for screen #{} (persistent={}): targetId={}, ws={}",
+                screenId, browser.persistent, endpoint.targetId(), endpoint.wsUrl());
 
-            if (conn.getResponseCode() != 200) {
-                throw new RuntimeException("Failed to create new tab for screen #" + screenId + ", HTTP " + conn.getResponseCode());
+            TabSession newSession = new TabSession(screenId, null, endpoint.targetId(), endpoint.wsUrl(), targetUrl, quality, fps, safeScale);
+            newSession.connect(width, height);
+            screenTabs.put(screenId, newSession);
+            if (this.stopping || lifecycleGeneration.get() != gen) {
+                screenTabs.remove(screenId, newSession);
+                newSession.close();
+                screenBrowsers.remove(screenId, browser);
+                browser.stop(false);
+                throw new IllegalStateException("CdpBrowserEngine stopped during connect");
             }
 
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line);
-                String json = sb.toString();
-
-                Matcher idMatcher = Pattern.compile("\"id\":\\s*\"([^\"]+)\"").matcher(json);
-                if (idMatcher.find()) targetId = idMatcher.group(1);
-
-                Matcher wsMatcher = Pattern.compile("\"webSocketDebuggerUrl\":\\s*\"(ws://[^\"]+)\"").matcher(json);
-                if (wsMatcher.find()) wsUrl = wsMatcher.group(1);
+            if (navigateAfterConnect && targetUrl != null && !targetUrl.isEmpty()) {
+                newSession.navigateAndCapture(targetUrl, width, height);
             }
+            return newSession;
         }
-
-        if (wsUrl == null) {
-            throw new RuntimeException("webSocketDebuggerUrl not found for screen #" + screenId);
-        }
-
-        LOGGER.info("Created isolated memory tab for screen #{}: contextId={}, targetId={}, ws={}", screenId, browserContextId, targetId, wsUrl);
-
-        TabSession newSession = new TabSession(screenId, browserContextId, targetId, wsUrl, targetUrl, quality, fps, scale);
-        newSession.connect(width, height);
-        screenTabs.put(screenId, newSession);
-
-        return newSession;
     }
 
-    public synchronized void closeTab(int screenId) {
-        TabSession session = screenTabs.remove(screenId);
-        if (session != null) {
-            final String targetId = session.getTargetId();
-            final String browserContextId = session.getBrowserContextId();
-            session.close();
+    public void closeTab(int screenId) {
+        Object lock = screenLocks.computeIfAbsent(screenId, k -> new Object());
+        synchronized (lock) {
+            TabSession session = screenTabs.remove(screenId);
+            if (session != null) {
+                session.close();
+            }
+            ScreenBrowser browser = screenBrowsers.remove(screenId);
+            if (browser != null) {
+                browser.stop(false);
+            }
+        }
+    }
 
-            // 非同期でタブおよび専用コンテキスト（Cookie・全メモリデータ）を安全に消去・破棄！
-            CompletableFuture.runAsync(() -> {
+    public void closeTabAndDeleteProfile(int screenId) {
+        final TabSession session;
+        final ScreenBrowser browser;
+        final Path profileDir;
+        Object lock = screenLocks.computeIfAbsent(screenId, k -> new Object());
+        synchronized (lock) {
+            session = screenTabs.remove(screenId);
+            browser = screenBrowsers.remove(screenId);
+            profileDir = browser != null ? browser.profileDir : getProfileDir(screenId);
+        }
+        if (session != null) {
+            session.close();
+        }
+
+        pendingCleanups.compute(screenId, (id, existing) -> {
+            CompletableFuture<Void> prev = existing != null ? existing : CompletableFuture.completedFuture(null);
+            return prev.handle((ignored, err) -> null).thenRunAsync(() -> {
                 try {
-                    if (targetId != null) {
-                        sendBrowserCommand("Target.closeTarget", Map.of("targetId", targetId)).get(1, TimeUnit.SECONDS);
+                    if (browser != null) {
+                        browser.stop(true);
                     }
-                    if (browserContextId != null) {
-                        sendBrowserCommand("Target.disposeBrowserContext", Map.of("browserContextId", browserContextId)).get(1, TimeUnit.SECONDS);
-                        LOGGER.info("Disposed BrowserContext memory for screen #{}: {}", screenId, browserContextId);
+                    if (profileDir != null) {
+                        deleteDirWithRetry(profileDir);
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    LOGGER.warn("Failed to delete profile directory for screen #{}: {}", screenId, e.getMessage());
+                }
             });
+        });
+    }
+
+    public void deleteScreenProfile(int screenId) {
+        awaitPendingCleanup(screenId);
+        Object lock = screenLocks.computeIfAbsent(screenId, k -> new Object());
+        synchronized (lock) {
+            TabSession session = screenTabs.remove(screenId);
+            if (session != null) {
+                session.close();
+            }
+            ScreenBrowser browser = screenBrowsers.remove(screenId);
+            if (browser != null) {
+                browser.stop(true);
+            }
+            Path profileDir = getProfileDir(screenId);
+            if (profileDir != null && Files.exists(profileDir)) {
+                deleteDirWithRetry(profileDir);
+            }
         }
     }
 
@@ -556,9 +762,6 @@ public class CdpBrowserEngine implements IBrowserEngine {
         return null;
     }
 
-    /**
-     * 視線カーソルの位置に合わせてブラウザ内に mouseMoved イベントを送信（PCのような自然なホバー効果を発火）
-     */
     public void updateScreenSettings(int screenId, int baseWidth, int baseHeight, int quality, int fps, double scale) {
         TabSession session = screenTabs.get(screenId);
         if (session != null && session.isAlive()) {
@@ -573,9 +776,6 @@ public class CdpBrowserEngine implements IBrowserEngine {
         }
     }
 
-    /**
-     * マウス左ボタンを押したまま視線移動（ドラッグ処理）
-     */
     public void dispatchMouseDrag(int screenId, int x, int y) {
         TabSession session = screenTabs.get(screenId);
         if (session != null && session.isAlive()) {
@@ -597,26 +797,28 @@ public class CdpBrowserEngine implements IBrowserEngine {
         }
     }
 
-    // 互換用メソッド (デフォルトスクリーン #1)
     @Override
     public BufferedImage renderPage(String target, int width, int height, int scrollY) throws Exception {
         return renderPageForScreen(1, target, width, height, scrollY);
     }
 
     public BufferedImage renderPageForScreen(int screenId, String target, int width, int height, int scrollY) throws Exception {
-        TabSession session = getOrCreateSession(screenId, target, width, height);
+        ServerBrowserConfig config = ServerBrowserConfig.get();
+        TabSession session = getOrCreateSessionInternal(
+            screenId, target, width, height, config.defaultQuality, config.defaultFps, config.defaultScale, false
+        );
         return session.navigateAndCapture(target, width, height);
     }
 
     public BufferedImage renderPageForScreen(int screenId, String target, int width, int height, int quality, int fps, double scale, int scrollY) throws Exception {
-        TabSession session = getOrCreateSession(screenId, target, width, height, quality, fps, scale);
+        TabSession session = getOrCreateSessionInternal(screenId, target, width, height, quality, fps, scale, false);
         session.updateSettings(width, height, quality, fps, scale);
         return session.navigateAndCapture(target, width, height);
     }
 
     public void openTab(int screenId, String initialUrl, int width, int height, int quality, int fps, double scale) {
         try {
-            TabSession session = getOrCreateSession(screenId, initialUrl, width, height, quality, fps, scale);
+            TabSession session = getOrCreateSessionInternal(screenId, initialUrl, width, height, quality, fps, scale, false);
             session.updateSettings(width, height, quality, fps, scale);
             if (initialUrl != null && !initialUrl.isEmpty()) {
                 session.navigateAndCapture(initialUrl, width, height);
@@ -631,8 +833,18 @@ public class CdpBrowserEngine implements IBrowserEngine {
         return session.performClick(x, y, clickCount, width, height);
     }
 
+    public BufferedImage performClickForScreen(int screenId, int x, int y, int clickCount, int width, int height, int quality, int fps, double scale, String fallbackUrl) throws Exception {
+        TabSession session = getOrCreateSession(screenId, fallbackUrl, width, height, quality, fps, scale);
+        return session.performClick(x, y, clickCount, width, height);
+    }
+
     public BufferedImage performRightClickForScreen(int screenId, int x, int y, int width, int height) throws Exception {
         TabSession session = getOrCreateSession(screenId, null, width, height);
+        return session.performRightClick(x, y, width, height);
+    }
+
+    public BufferedImage performRightClickForScreen(int screenId, int x, int y, int width, int height, int quality, int fps, double scale, String fallbackUrl) throws Exception {
+        TabSession session = getOrCreateSession(screenId, fallbackUrl, width, height, quality, fps, scale);
         return session.performRightClick(x, y, width, height);
     }
 
@@ -641,8 +853,18 @@ public class CdpBrowserEngine implements IBrowserEngine {
         return session.performTextInput(text, pressEnter, width, height);
     }
 
+    public BufferedImage performTextInputForScreen(int screenId, String text, boolean pressEnter, int width, int height, int quality, int fps, double scale, String fallbackUrl) throws Exception {
+        TabSession session = getOrCreateSession(screenId, fallbackUrl, width, height, quality, fps, scale);
+        return session.performTextInput(text, pressEnter, width, height);
+    }
+
     public BufferedImage performKeyPressForScreen(int screenId, String key, int keyCode, int width, int height) throws Exception {
         TabSession session = getOrCreateSession(screenId, null, width, height);
+        return session.performKeyPress(key, keyCode, width, height);
+    }
+
+    public BufferedImage performKeyPressForScreen(int screenId, String key, int keyCode, int width, int height, int quality, int fps, double scale, String fallbackUrl) throws Exception {
+        TabSession session = getOrCreateSession(screenId, fallbackUrl, width, height, quality, fps, scale);
         return session.performKeyPress(key, keyCode, width, height);
     }
 
@@ -651,8 +873,18 @@ public class CdpBrowserEngine implements IBrowserEngine {
         return session.performBackspace(count, width, height);
     }
 
+    public BufferedImage performBackspaceForScreen(int screenId, int count, int width, int height, int quality, int fps, double scale, String fallbackUrl) throws Exception {
+        TabSession session = getOrCreateSession(screenId, fallbackUrl, width, height, quality, fps, scale);
+        return session.performBackspace(count, width, height);
+    }
+
     public BufferedImage performScrollForScreen(int screenId, int x, int y, int deltaY, int width, int height) throws Exception {
         TabSession session = getOrCreateSession(screenId, null, width, height);
+        return session.performScroll(x, y, deltaY, width, height);
+    }
+
+    public BufferedImage performScrollForScreen(int screenId, int x, int y, int deltaY, int width, int height, int quality, int fps, double scale, String fallbackUrl) throws Exception {
+        TabSession session = getOrCreateSession(screenId, fallbackUrl, width, height, quality, fps, scale);
         return session.performScroll(x, y, deltaY, width, height);
     }
 
@@ -675,9 +907,6 @@ public class CdpBrowserEngine implements IBrowserEngine {
         return session.performReload(width, height);
     }
 
-    /**
-     * サイトの自律的な画面変化（動画・アニメーション・非同期ロードなど）を検知するための最新スクリーンショット取得
-     */
     public BufferedImage captureScreenshotForScreen(int screenId, int width, int height) throws Exception {
         TabSession session = screenTabs.get(screenId);
         if (session != null && session.isAlive()) {
@@ -686,38 +915,72 @@ public class CdpBrowserEngine implements IBrowserEngine {
         return null;
     }
 
-    public synchronized void stop() {
-        browserStarted = false;
-        if (browserControlWs != null) {
-            try {
-                browserControlWs.sendClose(WebSocket.NORMAL_CLOSURE, "Stopping").join();
-            } catch (Exception ignored) {}
-            browserControlWs = null;
-        }
-        for (CompletableFuture<String> future : browserPendingResponses.values()) {
-            future.cancel(true);
-        }
-        browserPendingResponses.clear();
+    public void stop() {
+        this.stopping = true;
+        this.lifecycleGeneration.incrementAndGet();
+        try {
+            List<TabSession> tabs = new ArrayList<>();
+            for (Integer sid : new ArrayList<>(screenTabs.keySet())) {
+                TabSession session = screenTabs.remove(sid);
+                if (session != null) {
+                    tabs.add(session);
+                }
+            }
+            for (TabSession session : tabs) {
+                session.close();
+            }
 
-        for (TabSession session : screenTabs.values()) {
-            session.close();
-        }
-        screenTabs.clear();
+            List<ScreenBrowser> browsers = new ArrayList<>();
+            for (Integer sid : new ArrayList<>(screenBrowsers.keySet())) {
+                ScreenBrowser browser = screenBrowsers.remove(sid);
+                if (browser != null) {
+                    browsers.add(browser);
+                }
+            }
 
-        if (process != null && process.isAlive()) {
-            process.destroyForcibly();
-            process = null;
+            if (!browsers.isEmpty()) {
+                List<CompletableFuture<Void>> stopFutures = new ArrayList<>(browsers.size());
+                for (ScreenBrowser browser : browsers) {
+                    stopFutures.add(CompletableFuture.runAsync(() -> browser.stop(false)));
+                }
+                try {
+                    CompletableFuture.allOf(stopFutures.toArray(CompletableFuture[]::new)).get(5, TimeUnit.SECONDS);
+                } catch (Exception ignored) {}
+            }
+
+            List<CompletableFuture<Void>> cleanups = new ArrayList<>(pendingCleanups.values());
+            if (!cleanups.isEmpty()) {
+                try {
+                    CompletableFuture.allOf(cleanups.toArray(CompletableFuture[]::new)).get(3, TimeUnit.SECONDS);
+                } catch (Exception ignored) {}
+            }
+            pendingCleanups.clear();
+            this.profilesRootDir = null;
+        } finally {
+            this.stopping = false;
         }
-        if (tempProfileDir != null) {
-            try {
-                deleteDirRecursively(tempProfileDir.toFile());
-            } catch (Exception ignored) {}
-            tempProfileDir = null;
-        }
-        activePort = 0;
     }
 
-    private void deleteDirRecursively(File file) {
+    private static void deleteDirWithRetry(Path dir) {
+        if (dir == null || !Files.exists(dir)) {
+            return;
+        }
+        for (int attempt = 0; attempt < 5; attempt++) {
+            deleteDirRecursively(dir.toFile());
+            if (!Files.exists(dir)) {
+                return;
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+    }
+
+    private static void deleteDirRecursively(File file) {
+        if (file == null || !file.exists()) return;
         if (file.isDirectory()) {
             File[] children = file.listFiles();
             if (children != null) {
@@ -750,7 +1013,7 @@ public class CdpBrowserEngine implements IBrowserEngine {
             return "https://" + trimmed;
         }
         // 日本語正規 Google 検索 (hl=ja を付与してボット判定を回避)
-        return "https://www.google.co.jp/search?hl=ja&q=" + java.net.URLEncoder.encode(trimmed, java.nio.charset.StandardCharsets.UTF_8);
+        return "https://www.google.co.jp/search?hl=ja&q=" + java.net.URLEncoder.encode(trimmed, StandardCharsets.UTF_8);
     }
 
     @Override
@@ -763,6 +1026,64 @@ public class CdpBrowserEngine implements IBrowserEngine {
         return executablePath != null && new File(executablePath).exists();
     }
 
+    private static String buildCommandJson(int id, String method, Map<String, Object> params) {
+        StringBuilder json = new StringBuilder(128);
+        json.append("{\"id\":").append(id).append(",\"method\":\"").append(escapeJson(method)).append("\"");
+        if (params != null && !params.isEmpty()) {
+            json.append(",\"params\":{");
+            boolean first = true;
+            for (Map.Entry<String, Object> entry : params.entrySet()) {
+                if (!first) json.append(",");
+                json.append("\"").append(escapeJson(entry.getKey())).append("\":");
+                Object val = entry.getValue();
+                if (val instanceof String s) {
+                    json.append("\"").append(escapeJson(s)).append("\"");
+                } else if (val instanceof Number || val instanceof Boolean) {
+                    json.append(val);
+                } else if (val == null) {
+                    json.append("null");
+                } else {
+                    json.append("\"").append(escapeJson(String.valueOf(val))).append("\"");
+                }
+                first = false;
+            }
+            json.append("}");
+        }
+        json.append("}");
+        return json.toString();
+    }
+
+    /**
+     * CDP レスポンスのルートレベル "id" のみを正確に取得（イベント内のネスト id 誤爆を防止）
+     */
+    private static Integer extractRootResponseId(String json) {
+        if (json == null || json.isEmpty()) return null;
+        // イベントメッセージは "method" を持ち、ルート "id" を持たない
+        if (json.startsWith("{\"method\":")) {
+            return null;
+        }
+        try {
+            // 巨大データ（captureScreenshot 等）の高速パース: 先頭付近に {"id":123, が来る標準形式を先にチェック
+            if (json.startsWith("{\"id\":")) {
+                int i = 6;
+                while (i < json.length() && Character.isWhitespace(json.charAt(i))) i++;
+                int start = i;
+                while (i < json.length() && Character.isDigit(json.charAt(i))) i++;
+                if (i > start) {
+                    return Integer.parseInt(json.substring(start, i));
+                }
+            }
+            JsonElement parsed = JsonParser.parseString(json);
+            if (parsed.isJsonObject()) {
+                JsonObject obj = parsed.getAsJsonObject();
+                if (obj.has("id") && obj.get("id").isJsonPrimitive()) {
+                    return obj.get("id").getAsInt();
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
     /**
      * スクリーン専用の独立したタブセッション（専用メモリ空間 / 独立 BrowserContext）
      */
@@ -771,13 +1092,15 @@ public class CdpBrowserEngine implements IBrowserEngine {
         private final String browserContextId;
         private final String targetId;
         private final String wsUrl;
-        private String currentUrl;
+        private volatile String currentUrl;
 
-        private WebSocket webSocket;
+        private volatile WebSocket webSocket;
+        private final Object sendLock = new Object();
+        private CompletableFuture<WebSocket> sendChain = CompletableFuture.completedFuture(null);
         private final AtomicInteger nextId = new AtomicInteger(1);
         private final Map<Integer, CompletableFuture<String>> pendingResponses = new ConcurrentHashMap<>();
         private final StringBuilder messageBuffer = new StringBuilder();
-        private boolean connected = false;
+        private volatile boolean connected = false;
         private volatile boolean screencastActive = false;
         private volatile long lastScreencastFrameTime = 0;
         private final AtomicBoolean isProcessingFrame = new AtomicBoolean(false);
@@ -785,14 +1108,15 @@ public class CdpBrowserEngine implements IBrowserEngine {
         private final AtomicReference<PendingFrame> latestPendingFrame = new AtomicReference<>(null);
 
         // 画面個別設定（FPS、JPEG品質、解像度スケール）
-        private int currentWidth = 128;
-        private int currentHeight = 128;
-        private int targetFps = 14;
-        private int targetQuality = 75;
-        private double scale = 1.0;
+        private volatile int currentWidth = 128;
+        private volatile int currentHeight = 128;
+        private volatile int targetFps = 60;
+        private volatile int targetQuality = 75;
+        private volatile double scale = 1.0;
+        private volatile boolean audioCaptureEnabled = false;
 
         public TabSession(int screenId, String browserContextId, String targetId, String wsUrl, String currentUrl) {
-            this(screenId, browserContextId, targetId, wsUrl, currentUrl, 75, 14, 1.0);
+            this(screenId, browserContextId, targetId, wsUrl, currentUrl, 75, 60, 1.0);
         }
 
         public TabSession(int screenId, String browserContextId, String targetId, String wsUrl, String currentUrl, int quality, int fps, double scale) {
@@ -801,9 +1125,9 @@ public class CdpBrowserEngine implements IBrowserEngine {
             this.targetId = targetId;
             this.wsUrl = wsUrl;
             this.currentUrl = currentUrl;
-            this.targetQuality = Math.max(10, Math.min(100, quality));
-            this.targetFps = Math.max(1, Math.min(60, fps));
-            this.scale = Math.max(0.01, scale);
+            this.targetQuality = Math.max(1, Math.min(100, quality));
+            this.targetFps = Math.max(1, Math.min(120, fps));
+            this.scale = Math.max(0.001, scale);
         }
 
         public int getScreenId() { return screenId; }
@@ -814,138 +1138,293 @@ public class CdpBrowserEngine implements IBrowserEngine {
         public boolean isAlive() { return connected && webSocket != null; }
 
         public void connect(int width, int height) throws Exception {
-            HttpClient client = HttpClient.newHttpClient();
-            webSocket = client.newWebSocketBuilder()
+            messageBuffer.setLength(0);
+            synchronized (sendLock) {
+                sendChain = CompletableFuture.completedFuture(null);
+            }
+
+            webSocket = sharedHttpClient.newWebSocketBuilder()
                 .buildAsync(URI.create(wsUrl), new WebSocketListener())
                 .get(5, TimeUnit.SECONDS);
 
             sendCommand("Page.enable", Map.of()).get(3, TimeUnit.SECONDS);
+            sendCommand("Runtime.enable", Map.of()).get(3, TimeUnit.SECONDS);
+            sendCommand("Runtime.addBinding", Map.of("name", "__sbAudioChunk")).get(2, TimeUnit.SECONDS);
+            boolean initialAudioEnabled = AudioBridge.isAvailable() && ServerBrowserConfig.get().enableAudio;
+            this.audioCaptureEnabled = initialAudioEnabled;
 
-            // ステルススクリプト注入（reCAPTCHA / Cloudflare ボット検出完全無効化 ＆ 汎用全画面 API エミュレーション）
-            String stealthJs = "Object.defineProperty(navigator, 'webdriver', { get: () => false });\n" +
-                "window.chrome = { runtime: {}, app: {}, csi: () => {}, loadTimes: () => {} };\n" +
-                "Object.defineProperty(navigator, 'languages', { get: () => ['ja-JP', 'ja', 'en-US', 'en'] });\n" +
-                "Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });\n" +
-                "(function() {\n" +
-                "    let currentFsElem = null;\n" +
-                "    const fsStyle = document.createElement('style');\n" +
-                "    fsStyle.id = '__sb_fs__';\n" +
-                "    fsStyle.textContent = '.__sb_fullscreen__ { position: fixed !important; top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; z-index: 2147483647 !important; margin: 0 !important; padding: 0 !important; background: #000 !important; } ' +\n" +
-                "        '.__sb_fullscreen__ video { position: absolute !important; top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; object-fit: contain !important; }';\n" +
-                "    function ensureStyle() { if (!document.getElementById('__sb_fs__') && document.head) document.head.appendChild(fsStyle); }\n" +
-                "    const notifyFs = function() {\n" +
-                "        document.dispatchEvent(new Event('fullscreenchange', { bubbles: true }));\n" +
-                "        document.dispatchEvent(new Event('webkitfullscreenchange', { bubbles: true }));\n" +
-                "        window.dispatchEvent(new Event('resize'));\n" +
-                "        setTimeout(() => window.dispatchEvent(new Event('resize')), 100);\n" +
-                "    };\n" +
-                "    const exitFs = function() {\n" +
-                "        if (currentFsElem) {\n" +
-                "            currentFsElem.classList.remove('__sb_fullscreen__');\n" +
-                "            currentFsElem = null;\n" +
-                "            notifyFs();\n" +
-                "        }\n" +
-                "        return Promise.resolve();\n" +
-                "    };\n" +
-                "    Element.prototype.requestFullscreen = function() {\n" +
-                "        ensureStyle();\n" +
-                "        if (currentFsElem) currentFsElem.classList.remove('__sb_fullscreen__');\n" +
-                "        currentFsElem = this;\n" +
-                "        this.classList.add('__sb_fullscreen__');\n" +
-                "        notifyFs();\n" +
-                "        return Promise.resolve();\n" +
-                "    };\n" +
-                "    Element.prototype.webkitRequestFullscreen = Element.prototype.requestFullscreen;\n" +
-                "    document.exitFullscreen = exitFs;\n" +
-                "    document.webkitExitFullscreen = exitFs;\n" +
-                "    try {\n" +
-                "        Object.defineProperty(document, 'fullscreenElement', { get: () => currentFsElem, configurable: true });\n" +
-                "        Object.defineProperty(document, 'webkitFullscreenElement', { get: () => currentFsElem, configurable: true });\n" +
-                "        Object.defineProperty(document, 'fullscreenEnabled', { get: () => true, configurable: true });\n" +
-                "        Object.defineProperty(document, 'webkitFullscreenEnabled', { get: () => true, configurable: true });\n" +
-                "    } catch(e) {}\n" +
-                "    window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && currentFsElem) exitFs(); }, true);\n" +
-                "    // 新しいタブ／ウィンドウでのオープンを現在の画面に強制リダイレクト（リンク不通バグの完全根絶）\n" +
-                "    window.open = function(url, target, features) {\n" +
-                "        if (url && typeof url === 'string') {\n" +
-                "            const trimmed = url.trim();\n" +
-                "            if (trimmed && trimmed !== 'about:blank' && !trimmed.startsWith('javascript:')) {\n" +
-                "                window.location.href = trimmed;\n" +
-                "                return window;\n" +
-                "            }\n" +
-                "        }\n" +
-                "        return window;\n" +
-                "    };\n" +
-                "    function fixTarget(el) {\n" +
-                "        if (!el) return;\n" +
-                "        const t = el.getAttribute('target');\n" +
-                "        if (t && t.toLowerCase() !== '_self') {\n" +
-                "            el.setAttribute('target', '_self');\n" +
-                "        }\n" +
-                "        if (el.target && el.target.toLowerCase() !== '_self') {\n" +
-                "            el.target = '_self';\n" +
-                "        }\n" +
-                "    }\n" +
-                "    document.addEventListener('click', function(e) {\n" +
-                "        let el = e.target;\n" +
-                "        while (el && el !== document) {\n" +
-                "            if (el.tagName === 'A' || el.tagName === 'AREA' || el.tagName === 'FORM') {\n" +
-                "                fixTarget(el);\n" +
-                "                break;\n" +
-                "            }\n" +
-                "            el = el.parentElement;\n" +
-                "        }\n" +
-                "    }, true);\n" +
-                "    document.addEventListener('auxclick', function(e) {\n" +
-                "        let el = e.target;\n" +
-                "        while (el && el !== document) {\n" +
-                "            if (el.tagName === 'A' && el.href) {\n" +
-                "                e.preventDefault();\n" +
-                "                fixTarget(el);\n" +
-                "                window.location.href = el.href;\n" +
-                "                break;\n" +
-                "            }\n" +
-                "            el = el.parentElement;\n" +
-                "        }\n" +
-                "    }, true);\n" +
-                "    document.addEventListener('submit', function(e) {\n" +
-                "        if (e.target && e.target.tagName === 'FORM') {\n" +
-                "            fixTarget(e.target);\n" +
-                "        }\n" +
-                "    }, true);\n" +
-                "    const tabObserver = new MutationObserver(function(mutations) {\n" +
-                "        for (let i = 0; i < mutations.length; i++) {\n" +
-                "            const m = mutations[i];\n" +
-                "            if (m.type === 'attributes' && m.attributeName === 'target') {\n" +
-                "                fixTarget(m.target);\n" +
-                "            } else if (m.type === 'childList') {\n" +
-                "                for (let j = 0; j < m.addedNodes.length; j++) {\n" +
-                "                    const node = m.addedNodes[j];\n" +
-                "                    if (node.nodeType === 1) {\n" +
-                "                        if (node.tagName === 'A' || node.tagName === 'FORM') fixTarget(node);\n" +
-                "                        if (node.querySelectorAll) {\n" +
-                "                            const targets = node.querySelectorAll('a[target], form[target]');\n" +
-                "                            for (let k = 0; k < targets.length; k++) fixTarget(targets[k]);\n" +
-                "                        }\n" +
-                "                    }\n" +
-                "                }\n" +
-                "            }\n" +
-                "        }\n" +
-                "    });\n" +
-                "    function initTabObserver() {\n" +
-                "        if (document.documentElement) {\n" +
-                "            tabObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['target'] });\n" +
-                "            const existing = document.querySelectorAll('a[target], form[target]');\n" +
-                "            for (let i = 0; i < existing.length; i++) fixTarget(existing[i]);\n" +
-                "        }\n" +
-                "    }\n" +
-                "    if (document.readyState === 'loading') {\n" +
-                "        document.addEventListener('DOMContentLoaded', initTabObserver);\n" +
-                "    } else {\n" +
-                "        initTabObserver();\n" +
-                "    }\n" +
-                "})();";
-            sendCommand("Page.addScriptToEvaluateOnNewDocument", Map.of("source", stealthJs)).get(2, TimeUnit.SECONDS);
+            // ステルススクリプト & フルスクリーン/新規タブ横取りスクリプト注入
+            StringBuilder scriptBuilder = new StringBuilder();
+            if (ServerBrowserConfig.get().enableStealthMode) {
+                scriptBuilder.append("Object.defineProperty(navigator, 'webdriver', { get: () => false });\n")
+                    .append("window.chrome = { runtime: {}, app: {}, csi: () => {}, loadTimes: () => {} };\n")
+                    .append("Object.defineProperty(navigator, 'languages', { get: () => ['ja-JP', 'ja', 'en-US', 'en'] });\n")
+                    .append("Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });\n");
+            }
+            scriptBuilder.append("(function() {\n")
+                .append("    let currentFsElem = null;\n")
+                .append("    const fsStyle = document.createElement('style');\n")
+                .append("    fsStyle.id = '__sb_fs__';\n")
+                .append("    fsStyle.textContent = '.__sb_fullscreen__ { position: fixed !important; top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; z-index: 2147483647 !important; margin: 0 !important; padding: 0 !important; background: #000 !important; } ' +\n")
+                .append("        '.__sb_fullscreen__ video { position: absolute !important; top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; object-fit: contain !important; }';\n")
+                .append("    function ensureStyle() { if (!document.getElementById('__sb_fs__') && document.head) document.head.appendChild(fsStyle); }\n")
+                .append("    const notifyFs = function() {\n")
+                .append("        document.dispatchEvent(new Event('fullscreenchange', { bubbles: true }));\n")
+                .append("        document.dispatchEvent(new Event('webkitfullscreenchange', { bubbles: true }));\n")
+                .append("        window.dispatchEvent(new Event('resize'));\n")
+                .append("        setTimeout(() => window.dispatchEvent(new Event('resize')), 100);\n")
+                .append("    };\n")
+                .append("    const exitFs = function() {\n")
+                .append("        if (currentFsElem) {\n")
+                .append("            currentFsElem.classList.remove('__sb_fullscreen__');\n")
+                .append("            currentFsElem = null;\n")
+                .append("            notifyFs();\n")
+                .append("        }\n")
+                .append("        return Promise.resolve();\n")
+                .append("    };\n")
+                .append("    Element.prototype.requestFullscreen = function() {\n")
+                .append("        ensureStyle();\n")
+                .append("        if (currentFsElem) currentFsElem.classList.remove('__sb_fullscreen__');\n")
+                .append("        currentFsElem = this;\n")
+                .append("        this.classList.add('__sb_fullscreen__');\n")
+                .append("        notifyFs();\n")
+                .append("        return Promise.resolve();\n")
+                .append("    };\n")
+                .append("    Element.prototype.webkitRequestFullscreen = Element.prototype.requestFullscreen;\n")
+                .append("    document.exitFullscreen = exitFs;\n")
+                .append("    document.webkitExitFullscreen = exitFs;\n")
+                .append("    try {\n")
+                .append("        Object.defineProperty(document, 'fullscreenElement', { get: () => currentFsElem, configurable: true });\n")
+                .append("        Object.defineProperty(document, 'webkitFullscreenElement', { get: () => currentFsElem, configurable: true });\n")
+                .append("        Object.defineProperty(document, 'fullscreenEnabled', { get: () => true, configurable: true });\n")
+                .append("        Object.defineProperty(document, 'webkitFullscreenEnabled', { get: () => true, configurable: true });\n")
+                .append("    } catch(e) {}\n")
+                .append("    window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && currentFsElem) exitFs(); }, true);\n")
+                .append("    window.open = function(url, target, features) {\n")
+                .append("        if (url && typeof url === 'string') {\n")
+                .append("            const trimmed = url.trim();\n")
+                .append("            if (trimmed && trimmed !== 'about:blank' && !trimmed.startsWith('javascript:')) {\n")
+                .append("                window.location.href = trimmed;\n")
+                .append("                return window;\n")
+                .append("            }\n")
+                .append("        }\n")
+                .append("        return window;\n")
+                .append("    };\n")
+                .append("    function fixTarget(el) {\n")
+                .append("        if (!el) return;\n")
+                .append("        const t = el.getAttribute('target');\n")
+                .append("        if (t && t.toLowerCase() !== '_self') {\n")
+                .append("            el.setAttribute('target', '_self');\n")
+                .append("        }\n")
+                .append("        if (el.target && el.target.toLowerCase() !== '_self') {\n")
+                .append("            el.target = '_self';\n")
+                .append("        }\n")
+                .append("    }\n")
+                .append("    document.addEventListener('click', function(e) {\n")
+                .append("        let el = e.target;\n")
+                .append("        while (el && el !== document) {\n")
+                .append("            if (el.tagName === 'A' || el.tagName === 'AREA' || el.tagName === 'FORM') {\n")
+                .append("                fixTarget(el);\n")
+                .append("                break;\n")
+                .append("            }\n")
+                .append("            el = el.parentElement;\n")
+                .append("        }\n")
+                .append("    }, true);\n")
+                .append("    document.addEventListener('auxclick', function(e) {\n")
+                .append("        let el = e.target;\n")
+                .append("        while (el && el !== document) {\n")
+                .append("            if (el.tagName === 'A' && el.href) {\n")
+                .append("                e.preventDefault();\n")
+                .append("                fixTarget(el);\n")
+                .append("                window.location.href = el.href;\n")
+                .append("                break;\n")
+                .append("            }\n")
+                .append("            el = el.parentElement;\n")
+                .append("        }\n")
+                .append("    }, true);\n")
+                .append("    document.addEventListener('submit', function(e) {\n")
+                .append("        if (e.target && e.target.tagName === 'FORM') {\n")
+                .append("            fixTarget(e.target);\n")
+                .append("        }\n")
+                .append("    }, true);\n")
+                .append("    const tabObserver = new MutationObserver(function(mutations) {\n")
+                .append("        for (let i = 0; i < mutations.length; i++) {\n")
+                .append("            const m = mutations[i];\n")
+                .append("            if (m.type === 'attributes' && m.attributeName === 'target') {\n")
+                .append("                fixTarget(m.target);\n")
+                .append("            } else if (m.type === 'childList') {\n")
+                .append("                for (let j = 0; j < m.addedNodes.length; j++) {\n")
+                .append("                    const node = m.addedNodes[j];\n")
+                .append("                    if (node.nodeType === 1) {\n")
+                .append("                        if (node.tagName === 'A' || node.tagName === 'FORM') fixTarget(node);\n")
+                .append("                        if (node.querySelectorAll) {\n")
+                .append("                            const targets = node.querySelectorAll('a[target], form[target]');\n")
+                .append("                            for (let k = 0; k < targets.length; k++) fixTarget(targets[k]);\n")
+                .append("                        }\n")
+                .append("                    }\n")
+                .append("                }\n")
+                .append("            }\n")
+                .append("        }\n")
+                .append("    });\n")
+                .append("    function initTabObserver() {\n")
+                .append("        if (document.documentElement) {\n")
+                .append("            tabObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['target'] });\n")
+                .append("            const existing = document.querySelectorAll('a[target], form[target]');\n")
+                .append("            for (let i = 0; i < existing.length; i++) fixTarget(existing[i]);\n")
+                .append("        }\n")
+                .append("    }\n")
+                .append("    if (document.readyState === 'loading') {\n")
+                .append("        document.addEventListener('DOMContentLoaded', initTabObserver);\n")
+                .append("    } else {\n")
+                .append("        initTabObserver();\n")
+                .append("    }\n")
+                .append("})();\n")
+                // Web Audio API リアルタイム音声キャプチャ (CSP非依存 Runtime.addBinding 経由、サイト例外を完全隔離)
+                .append("try {\n")
+                .append("(function() {\n")
+                .append("    if (typeof window.__sbAudioEnabled === 'undefined') {\n")
+                .append("        window.__sbAudioEnabled = ").append(initialAudioEnabled).append(";\n")
+                .append("    }\n")
+                .append("    let ctx = null;\n")
+                .append("    let proc = null;\n")
+                .append("    let zero = null;\n")
+                .append("    const hooked = new WeakSet();\n")
+                .append("    let silentChunks = 0;\n")
+                .append("    let monoScratch = null;\n")
+                .append("    let resampledScratch = null;\n")
+                .append("    function ensureGraph() {\n")
+                .append("        if (ctx) return;\n")
+                .append("        const AudioCtx = window.AudioContext || window.webkitAudioContext;\n")
+                .append("        if (!AudioCtx) return;\n")
+                .append("        ctx = new AudioCtx({ sampleRate: 48000 });\n")
+                .append("        proc = ctx.createScriptProcessor(2048, 2, 1);\n")
+                .append("        zero = ctx.createGain();\n")
+                .append("        zero.gain.value = 0;\n")
+                .append("        proc.onaudioprocess = function(ev) {\n")
+                .append("            if (!window.__sbAudioEnabled || typeof window.__sbAudioChunk !== 'function') return;\n")
+                .append("            const inBuf = ev.inputBuffer;\n")
+                .append("            const len = inBuf.length;\n")
+                .append("            if (!len) return;\n")
+                .append("            if (!monoScratch || monoScratch.length !== len) monoScratch = new Float32Array(len);\n")
+                .append("            const ch0 = inBuf.getChannelData(0);\n")
+                .append("            if (inBuf.numberOfChannels >= 2) {\n")
+                .append("                const ch1 = inBuf.getChannelData(1);\n")
+                .append("                for (let i = 0; i < len; i++) monoScratch[i] = 0.5 * (ch0[i] + ch1[i]);\n")
+                .append("            } else {\n")
+                .append("                monoScratch.set(ch0);\n")
+                .append("            }\n")
+                .append("            let maxAbs = 0;\n")
+                .append("            for (let i = 0; i < len; i++) {\n")
+                .append("                const a = monoScratch[i] < 0 ? -monoScratch[i] : monoScratch[i];\n")
+                .append("                if (a > maxAbs) maxAbs = a;\n")
+                .append("            }\n")
+                .append("            if (maxAbs < 0.0005) {\n")
+                .append("                silentChunks++;\n")
+                .append("                if (silentChunks > 6) return;\n")
+                .append("            } else {\n")
+                .append("                silentChunks = 0;\n")
+                .append("            }\n")
+                .append("            let srcSamples = monoScratch;\n")
+                .append("            let outLen = len;\n")
+                .append("            const actualSr = ctx.sampleRate || 48000;\n")
+                .append("            if (actualSr !== 48000) {\n")
+                .append("                outLen = Math.max(1, Math.round(len * 48000 / actualSr));\n")
+                .append("                if (!resampledScratch || resampledScratch.length !== outLen) resampledScratch = new Float32Array(outLen);\n")
+                .append("                const ratio = (len - 1) / Math.max(1, outLen - 1);\n")
+                .append("                for (let i = 0; i < outLen; i++) {\n")
+                .append("                    const pos = i * ratio;\n")
+                .append("                    const idx = Math.floor(pos);\n")
+                .append("                    const frac = pos - idx;\n")
+                .append("                    const s0 = monoScratch[idx];\n")
+                .append("                    const s1 = (idx + 1 < len) ? monoScratch[idx + 1] : s0;\n")
+                .append("                    resampledScratch[i] = s0 + (s1 - s0) * frac;\n")
+                .append("                }\n")
+                .append("                srcSamples = resampledScratch;\n")
+                .append("            }\n")
+                .append("            const bytes = new Uint8Array(outLen * 2);\n")
+                .append("            for (let i = 0; i < outLen; i++) {\n")
+                .append("                let v = srcSamples[i];\n")
+                .append("                if (v > 1) v = 1;\n")
+                .append("                else if (v < -1) v = -1;\n")
+                .append("                const s = v < 0 ? Math.round(v * 32768) : Math.round(v * 32767);\n")
+                .append("                bytes[i * 2] = s & 0xff;\n")
+                .append("                bytes[i * 2 + 1] = (s >> 8) & 0xff;\n")
+                .append("            }\n")
+                .append("            let bin = '';\n")
+                .append("            const chunk = 0x8000;\n")
+                .append("            for (let i = 0; i < bytes.length; i += chunk) {\n")
+                .append("                bin += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + chunk, bytes.length)));\n")
+                .append("            }\n")
+                .append("            window.__sbAudioChunk(btoa(bin));\n")
+                .append("        };\n")
+                .append("        proc.connect(zero);\n")
+                .append("        zero.connect(ctx.destination);\n")
+                .append("    }\n")
+                .append("    function hookMedia(el) {\n")
+                .append("        if (!el || hooked.has(el)) return;\n")
+                .append("        const src = el.currentSrc || el.src || '';\n")
+                .append("        if (!src && !el.srcObject) return;\n")
+                .append("        ensureGraph();\n")
+                .append("        if (!ctx || !proc) return;\n")
+                .append("        if (ctx.state === 'suspended') {\n")
+                .append("            ctx.resume().catch(function() {});\n")
+                .append("        }\n")
+                .append("        let sameOrigin = src.startsWith('blob:') || src.startsWith('data:') || Boolean(el.crossOrigin) || Boolean(el.srcObject);\n")
+                .append("        if (!sameOrigin && src) {\n")
+                .append("            try { sameOrigin = new URL(src, window.location.href).origin === window.location.origin; } catch (_) {}\n")
+                .append("        }\n")
+                .append("        if (sameOrigin && !el.srcObject) {\n")
+                .append("            try {\n")
+                .append("                const node = ctx.createMediaElementSource(el);\n")
+                .append("                node.connect(proc);\n")
+                .append("                hooked.add(el);\n")
+                .append("                return;\n")
+                .append("            } catch (_) {}\n")
+                .append("        }\n")
+                .append("        try {\n")
+                .append("            const stream = el.captureStream ? el.captureStream() : (el.mozCaptureStream ? el.mozCaptureStream() : null);\n")
+                .append("            if (stream && stream.getAudioTracks && stream.getAudioTracks().length > 0) {\n")
+                .append("                const node = ctx.createMediaStreamSource(stream);\n")
+                .append("                node.connect(proc);\n")
+                .append("                hooked.add(el);\n")
+                .append("            }\n")
+                .append("        } catch (_) {}\n")
+                .append("    }\n")
+                .append("    function scanMedia() {\n")
+                .append("        try {\n")
+                .append("            if (!window.__sbAudioEnabled) return;\n")
+                .append("            const list = document.querySelectorAll('video, audio');\n")
+                .append("            for (let i = 0; i < list.length; i++) {\n")
+                .append("                if (!list[i].paused) hookMedia(list[i]);\n")
+                .append("            }\n")
+                .append("        } catch (_) {}\n")
+                .append("    }\n")
+                .append("    window.__sbScanAudio = scanMedia;\n")
+                .append("    const origPlay = HTMLMediaElement.prototype.play;\n")
+                .append("    if (origPlay) {\n")
+                .append("        HTMLMediaElement.prototype.play = function() {\n")
+                .append("            try {\n")
+                .append("                if (window.__sbAudioEnabled) {\n")
+                .append("                    hookMedia(this);\n")
+                .append("                    if (ctx && ctx.state === 'suspended') ctx.resume().catch(function() {});\n")
+                .append("                }\n")
+                .append("            } catch (_) {}\n")
+                .append("            return origPlay.apply(this, arguments);\n")
+                .append("        };\n")
+                .append("    }\n")
+                .append("    ['play', 'playing', 'loadeddata'].forEach(function(evt) {\n")
+                .append("        document.addEventListener(evt, function(e) {\n")
+                .append("            try {\n")
+                .append("                if (window.__sbAudioEnabled && e.target && typeof HTMLMediaElement !== 'undefined' && e.target instanceof HTMLMediaElement) {\n")
+                .append("                    hookMedia(e.target);\n")
+                .append("                }\n")
+                .append("            } catch (_) {}\n")
+                .append("        }, true);\n")
+                .append("    });\n")
+                .append("    setInterval(scanMedia, 1500);\n")
+                .append("})();\n")
+                .append("} catch(e) {}");
+            sendCommand("Page.addScriptToEvaluateOnNewDocument", Map.of("source", scriptBuilder.toString())).get(2, TimeUnit.SECONDS);
 
             // 解像度設定（指定された解像度スケールを初期から正確に反映）
             int renderW = Math.max(16, Math.min(16384, (int) Math.round(width * this.scale)));
@@ -962,44 +1441,52 @@ public class CdpBrowserEngine implements IBrowserEngine {
 
             connected = true;
 
-            // 超高速 GPU Screencast ストリーミング開始（目標 FPS・品質・解像度を完全に反映！）
+            // 超高速 GPU Screencast ストリーミング開始
             startScreencast(renderW, renderH, this.targetQuality, this.targetFps);
         }
 
-        public synchronized CompletableFuture<String> sendCommand(String method, Map<String, Object> params) {
+        public CompletableFuture<String> sendCommand(String method, Map<String, Object> params) {
             int id = nextId.getAndIncrement();
             CompletableFuture<String> future = new CompletableFuture<>();
             pendingResponses.put(id, future);
+            String payload = buildCommandJson(id, method, params);
 
-            StringBuilder json = new StringBuilder();
-            json.append("{\"id\":").append(id).append(",\"method\":\"").append(method).append("\"");
-            if (params != null && !params.isEmpty()) {
-                json.append(",\"params\":{");
-                boolean first = true;
-                for (Map.Entry<String, Object> entry : params.entrySet()) {
-                    if (!first) json.append(",");
-                    json.append("\"").append(entry.getKey()).append("\":");
-                    Object val = entry.getValue();
-                    if (val instanceof String s) {
-                        json.append("\"").append(escapeJson(s)).append("\"");
-                    } else if (val instanceof Number || val instanceof Boolean) {
-                        json.append(val);
-                    } else {
-                        json.append("\"").append(escapeJson(String.valueOf(val))).append("\"");
-                    }
-                    first = false;
-                }
-                json.append("}");
-            }
-            json.append("}");
-
-            if (webSocket != null) {
-                webSocket.sendText(json.toString(), true);
-            } else {
+            WebSocket ws = webSocket;
+            if (ws == null) {
+                pendingResponses.remove(id);
                 future.completeExceptionally(new IllegalStateException("WebSocket for screen #" + screenId + " is not connected"));
+                return future;
+            }
+
+            // 重要: Java HttpClient WebSocket の Send pending 例外を防ぐため送信を直列化
+            synchronized (sendLock) {
+                sendChain = sendChain.handle((ignored, err) -> null)
+                    .thenCompose(ignored -> {
+                        WebSocket current = webSocket;
+                        if (current == null) {
+                            pendingResponses.remove(id);
+                            future.completeExceptionally(new IllegalStateException("WebSocket for screen #" + screenId + " closed"));
+                            return CompletableFuture.completedFuture(null);
+                        }
+                        return current.sendText(payload, true).whenComplete((sentWs, sendErr) -> {
+                            if (sendErr != null) {
+                                pendingResponses.remove(id);
+                                future.completeExceptionally(sendErr);
+                            }
+                        });
+                    });
             }
 
             return future;
+        }
+
+        private void restartScreencastIfActive() {
+            if (screencastActive) {
+                try {
+                    stopScreencast();
+                    startScreencast(this.currentWidth, this.currentHeight, this.targetQuality, this.targetFps);
+                } catch (Exception ignored) {}
+            }
         }
 
         public BufferedImage navigateAndCapture(String target, int width, int height) throws Exception {
@@ -1007,19 +1494,13 @@ public class CdpBrowserEngine implements IBrowserEngine {
             this.currentUrl = formatted;
             sendCommand("Page.navigate", Map.of("url", formatted)).get(5, TimeUnit.SECONDS);
             Thread.sleep(600);
-            // ページ遷移で Screencast がリセットされた場合に備え、確実に再開・ストリーム維持
-            if (screencastActive) {
-                try {
-                    stopScreencast();
-                    startScreencast(this.currentWidth, this.currentHeight, this.targetQuality, this.targetFps);
-                } catch (Exception ignored) {}
-            }
+            restartScreencastIfActive();
             return captureScreenshot(width, height);
         }
 
         public String fetchCurrentLocationUrl() {
             try {
-                String res = sendCommand("Runtime.evaluate", Map.of("expression", "window.location.href")).get(1, TimeUnit.SECONDS);
+                String res = sendCommand("Runtime.evaluate", Map.of("expression", "window.location.href", "returnByValue", true)).get(1, TimeUnit.SECONDS);
                 Matcher m = Pattern.compile("\"value\":\\s*\"([^\"]+)\"").matcher(res);
                 if (m.find()) {
                     String url = m.group(1).replace("\\/", "/");
@@ -1036,7 +1517,6 @@ public class CdpBrowserEngine implements IBrowserEngine {
 
         public void dispatchMouseMove(int x, int y) {
             long now = System.currentTimeMillis();
-            // 同一座標、または直近 40ms 以内の送信はスロットリング（画面外アンホバーは即時送信）
             if (x == lastSentMouseX && y == lastSentMouseY) {
                 return;
             }
@@ -1081,7 +1561,7 @@ public class CdpBrowserEngine implements IBrowserEngine {
                 moveParams.put("x", Math.max(-100, sx));
                 moveParams.put("y", Math.max(-100, sy));
                 moveParams.put("button", "left");
-                moveParams.put("buttons", 1); // 左ボタンドラッグ中！
+                moveParams.put("buttons", 1);
                 moveParams.put("pointerType", "mouse");
                 sendCommand("Input.dispatchMouseEvent", moveParams);
             } catch (Exception ignored) {}
@@ -1123,7 +1603,6 @@ public class CdpBrowserEngine implements IBrowserEngine {
             int sx = (int) Math.round(x * scale);
             int sy = (int) Math.round(y * scale);
             if (clickCount >= 2) {
-                // CDP での完全なダブルクリックシーケンス（clickCount 1 -> 2 をアトミックに送信）
                 Map<String, Object> p1 = new HashMap<>();
                 p1.put("type", "mousePressed");
                 p1.put("x", sx);
@@ -1140,7 +1619,7 @@ public class CdpBrowserEngine implements IBrowserEngine {
                 r1.put("clickCount", 1);
                 sendCommand("Input.dispatchMouseEvent", r1).get(1, TimeUnit.SECONDS);
 
-                Thread.sleep(40); // 自然なダブルクリック間隔
+                Thread.sleep(40);
 
                 Map<String, Object> p2 = new HashMap<>();
                 p2.put("type", "mousePressed");
@@ -1158,7 +1637,6 @@ public class CdpBrowserEngine implements IBrowserEngine {
                 r2.put("clickCount", 2);
                 sendCommand("Input.dispatchMouseEvent", r2).get(1, TimeUnit.SECONDS);
             } else {
-                // 通常のシングルクリック
                 Map<String, Object> pressParams = new HashMap<>();
                 pressParams.put("type", "mousePressed");
                 pressParams.put("x", sx);
@@ -1178,15 +1656,9 @@ public class CdpBrowserEngine implements IBrowserEngine {
 
             Thread.sleep(250);
             String previousUrl = this.currentUrl;
-            String newUrl = fetchCurrentLocationUrl(); // 最新のページURLを取得・追跡
+            String newUrl = fetchCurrentLocationUrl();
             if (newUrl != null && previousUrl != null && !newUrl.equalsIgnoreCase(previousUrl)) {
-                // ページが別URLへ遷移した場合、Screencastを再起動してストリームを新ドキュメントに確実同期！
-                if (screencastActive) {
-                    try {
-                        stopScreencast();
-                        startScreencast(this.currentWidth, this.currentHeight, this.targetQuality, this.targetFps);
-                    } catch (Exception ignored) {}
-                }
+                restartScreencastIfActive();
             }
             return captureScreenshot(width, height);
         }
@@ -1204,8 +1676,8 @@ public class CdpBrowserEngine implements IBrowserEngine {
 
             Map<String, Object> releaseParams = new HashMap<>();
             releaseParams.put("type", "mouseReleased");
-            releaseParams.put("x", x);
-            releaseParams.put("y", y);
+            releaseParams.put("x", sx);
+            releaseParams.put("y", sy);
             releaseParams.put("button", "right");
             releaseParams.put("clickCount", 1);
             sendCommand("Input.dispatchMouseEvent", releaseParams).get(2, TimeUnit.SECONDS);
@@ -1219,7 +1691,7 @@ public class CdpBrowserEngine implements IBrowserEngine {
             sendCommand("Input.insertText", Map.of("text", text)).get(2, TimeUnit.SECONDS);
 
             if (pressEnter) {
-                performKeyPress("Enter", 13, width, height);
+                return performKeyPress("Enter", 13, width, height);
             } else {
                 Thread.sleep(200);
             }
@@ -1247,12 +1719,7 @@ public class CdpBrowserEngine implements IBrowserEngine {
                 String previousUrl = this.currentUrl;
                 String newUrl = fetchCurrentLocationUrl();
                 if (newUrl != null && previousUrl != null && !newUrl.equalsIgnoreCase(previousUrl)) {
-                    if (screencastActive) {
-                        try {
-                            stopScreencast();
-                            startScreencast(this.currentWidth, this.currentHeight, this.targetQuality, this.targetFps);
-                        } catch (Exception ignored) {}
-                    }
+                    restartScreencastIfActive();
                 }
             }
             return captureScreenshot(width, height);
@@ -1291,7 +1758,6 @@ public class CdpBrowserEngine implements IBrowserEngine {
             final int sx = (int) Math.round(((cursorX >= 0 && cursorX < width) ? cursorX : width / 2) * scale);
             final int sy = (int) Math.round(((cursorY >= 0 && cursorY < height) ? cursorY : height / 2) * scale);
 
-            // 1. カーソル下の要素が内部スクロールコンテナ（YouTube Shorts、モーダル、チャット欄等）かどうかを判定してスクロール
             String js = "(function(x, y, delta) { " +
                 "var el = document.elementFromPoint(x, y); " +
                 "while (el && el !== document.documentElement && el !== document.body) { " +
@@ -1315,8 +1781,6 @@ public class CdpBrowserEngine implements IBrowserEngine {
                 }
             } catch (Exception ignored) {}
 
-            // 2. 内部コンテナがスクロールされなかった場合のみ、ネイティブ CDP mouseWheel を 1 回だけ送信！
-            // （これだけで Chrome がページ全体を重複なく正確に 1 回分スクロールする！）
             if (!containerScrolled) {
                 try {
                     Map<String, Object> wheelParams = new HashMap<>();
@@ -1338,6 +1802,7 @@ public class CdpBrowserEngine implements IBrowserEngine {
             sendCommand("Runtime.evaluate", Map.of("expression", "window.history.back();")).get(1, TimeUnit.SECONDS);
             Thread.sleep(600);
             fetchCurrentLocationUrl();
+            restartScreencastIfActive();
             return captureScreenshot(width, height);
         }
 
@@ -1345,6 +1810,7 @@ public class CdpBrowserEngine implements IBrowserEngine {
             sendCommand("Runtime.evaluate", Map.of("expression", "window.history.forward();")).get(1, TimeUnit.SECONDS);
             Thread.sleep(600);
             fetchCurrentLocationUrl();
+            restartScreencastIfActive();
             return captureScreenshot(width, height);
         }
 
@@ -1356,12 +1822,13 @@ public class CdpBrowserEngine implements IBrowserEngine {
             }
             Thread.sleep(800);
             fetchCurrentLocationUrl();
+            restartScreencastIfActive();
             return captureScreenshot(width, height);
         }
 
         public BufferedImage captureScreenshot(int width, int height) throws Exception {
-            // 高速・軽量な JPEG 転送 (画質 75: 転送サイズ削減とデコード高速化、地図パレット変換に最適な黄金比)
-            CompletableFuture<String> future = sendCommand("Page.captureScreenshot", Map.of("format", "jpeg", "quality", 75));
+            int qual = Math.max(1, Math.min(100, this.targetQuality));
+            CompletableFuture<String> future = sendCommand("Page.captureScreenshot", Map.of("format", "jpeg", "quality", qual));
             String response = future.get(5, TimeUnit.SECONDS);
 
             int dataIdx = response.indexOf("\"data\":");
@@ -1369,7 +1836,7 @@ public class CdpBrowserEngine implements IBrowserEngine {
                 throw new RuntimeException("Screenshot data not found in response for screen #" + screenId);
             }
             int quoteStart = response.indexOf("\"", dataIdx + 7);
-            int quoteEnd = response.lastIndexOf("\"");
+            int quoteEnd = (quoteStart != -1) ? response.indexOf("\"", quoteStart + 1) : -1;
             if (quoteStart == -1 || quoteEnd <= quoteStart) {
                 throw new RuntimeException("Failed to parse base64 for screen #" + screenId);
             }
@@ -1388,15 +1855,17 @@ public class CdpBrowserEngine implements IBrowserEngine {
         public void close() {
             connected = false;
             stopScreencast();
+            latestPendingFrame.set(null);
             for (CompletableFuture<String> future : pendingResponses.values()) {
                 future.cancel(true);
             }
             pendingResponses.clear();
-            if (webSocket != null) {
+            WebSocket ws = webSocket;
+            webSocket = null;
+            if (ws != null) {
                 try {
-                    webSocket.sendClose(WebSocket.NORMAL_CLOSURE, "Close tab").join();
+                    ws.sendClose(WebSocket.NORMAL_CLOSURE, "Close tab").get(1, TimeUnit.SECONDS);
                 } catch (Exception ignored) {}
-                webSocket = null;
             }
         }
 
@@ -1425,8 +1894,8 @@ public class CdpBrowserEngine implements IBrowserEngine {
             try {
                 this.currentWidth = width;
                 this.currentHeight = height;
-                this.targetQuality = Math.max(10, Math.min(100, quality));
-                this.targetFps = Math.max(1, Math.min(60, fps));
+                this.targetQuality = Math.max(1, Math.min(100, quality));
+                this.targetFps = Math.max(1, Math.min(120, fps));
 
                 Map<String, Object> params = new HashMap<>();
                 params.put("format", "jpeg");
@@ -1445,16 +1914,15 @@ public class CdpBrowserEngine implements IBrowserEngine {
 
         public void updateSettings(int baseWidth, int baseHeight, int quality, int fps, double scale) {
             try {
-                this.targetQuality = Math.max(10, Math.min(100, quality));
-                this.targetFps = Math.max(1, Math.min(60, fps));
-                this.scale = Math.max(0.01, scale);
+                this.targetQuality = Math.max(1, Math.min(100, quality));
+                this.targetFps = Math.max(1, Math.min(120, fps));
+                this.scale = Math.max(0.001, scale);
 
                 int renderW = Math.max(16, Math.min(16384, (int) Math.round(baseWidth * this.scale)));
                 int renderH = Math.max(16, Math.min(16384, (int) Math.round(baseHeight * this.scale)));
                 this.currentWidth = renderW;
                 this.currentHeight = renderH;
 
-                // 1. 解像度（DeviceMetrics）の動的更新
                 Map<String, Object> metrics = new HashMap<>();
                 metrics.put("width", renderW);
                 metrics.put("height", renderH);
@@ -1462,7 +1930,6 @@ public class CdpBrowserEngine implements IBrowserEngine {
                 metrics.put("mobile", false);
                 sendCommand("Emulation.setDeviceMetricsOverride", metrics);
 
-                // 2. Screencast を再起動して新設定（FPS・品質・解像度）を即時適用
                 stopScreencast();
                 startScreencast(renderW, renderH, this.targetQuality, this.targetFps);
                 LOGGER.info("Updated screen #{} settings: {}x{} (scale: {}x), {} FPS, {}% quality",
@@ -1474,7 +1941,9 @@ public class CdpBrowserEngine implements IBrowserEngine {
 
         public void stopScreencast() {
             try {
-                sendCommand("Page.stopScreencast", Map.of());
+                if (webSocket != null) {
+                    sendCommand("Page.stopScreencast", Map.of());
+                }
                 this.screencastActive = false;
             } catch (Exception ignored) {}
         }
@@ -1500,7 +1969,7 @@ public class CdpBrowserEngine implements IBrowserEngine {
                     return;
                 }
                 int quoteStart = msg.indexOf("\"", dataIdx + 7);
-                int quoteEnd = msg.indexOf("\"", quoteStart + 1);
+                int quoteEnd = (quoteStart != -1) ? msg.indexOf("\"", quoteStart + 1) : -1;
                 if (quoteStart == -1 || quoteEnd <= quoteStart) {
                     ackScreencastFrame(sessionId);
                     return;
@@ -1508,15 +1977,12 @@ public class CdpBrowserEngine implements IBrowserEngine {
 
                 final String base64 = msg.substring(quoteStart + 1, quoteEnd);
 
-                // 【大型ディスプレイ対応 Coalescing 処理】
-                // 前フレームがまだマイクラ側に描画中であっても、到着した最新フレームを上書き保持！
-                // 古い未処理フレームがあった場合のみ即座に ACK して Chrome のバッファを解放
+                // Coalescing: 常に最新フレームのみ保持し、古い未処理フレームは即 ACK
                 PendingFrame previous = latestPendingFrame.getAndSet(new PendingFrame(sessionId, base64));
                 if (previous != null) {
                     ackScreencastFrame(previous.sessionId());
                 }
 
-                // ワーカースレッドが現在待機中であれば直ちに処理ループを起動
                 tryStartFrameProcessing();
             } catch (Exception e) {
                 LOGGER.warn("Error processing screencastFrame for screen #{}: {}", screenId, e.getMessage());
@@ -1542,8 +2008,9 @@ public class CdpBrowserEngine implements IBrowserEngine {
                         byte[] bytes = Base64.getDecoder().decode(frame.base64());
                         try (ByteArrayInputStream bais = new ByteArrayInputStream(bytes)) {
                             BufferedImage img = ImageIO.read(bais);
-                            if (img != null && globalFrameConsumer != null) {
-                                globalFrameConsumer.accept(screenId, img);
+                            BiConsumer<Integer, BufferedImage> consumer = globalFrameConsumer;
+                            if (img != null && consumer != null) {
+                                consumer.accept(screenId, img);
                             }
                         }
                     } catch (Exception e) {
@@ -1552,19 +2019,21 @@ public class CdpBrowserEngine implements IBrowserEngine {
                         ackScreencastFrame(frame.sessionId());
                     }
 
-                    long targetInterval = Math.max(16, 1000 / Math.max(1, targetFps));
+                    long targetInterval = Math.max(8, 1000L / Math.max(1, targetFps));
                     long elapsed = System.currentTimeMillis() - startTime;
                     long delay = Math.max(0, targetInterval - elapsed);
                     if (delay > 0) {
                         try {
                             Thread.sleep(delay);
-                        } catch (InterruptedException ignored) {}
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
                     }
                 }
             } finally {
                 isProcessingFrame.set(false);
-                // ループ終了直前に新しいフレームがセットされていた場合の取りこぼし防止
-                if (latestPendingFrame.get() != null) {
+                if (connected && screencastActive && latestPendingFrame.get() != null) {
                     tryStartFrameProcessing();
                 }
             }
@@ -1572,10 +2041,51 @@ public class CdpBrowserEngine implements IBrowserEngine {
 
         private void ackScreencastFrame(int sessionId) {
             try {
+                if (!connected || webSocket == null) return;
                 Map<String, Object> params = new HashMap<>();
                 params.put("sessionId", sessionId);
                 sendCommand("Page.screencastFrameAck", params);
             } catch (Exception ignored) {}
+        }
+
+        public void setAudioCaptureEnabled(boolean enabled) {
+            this.audioCaptureEnabled = enabled;
+            if (!connected || webSocket == null) {
+                return;
+            }
+            try {
+                String expr = "window.__sbAudioEnabled = " + enabled + ";"
+                    + (enabled ? " if (typeof window.__sbScanAudio === 'function') window.__sbScanAudio();" : "");
+                sendCommand("Runtime.evaluate", Map.of("expression", expr));
+            } catch (Exception ignored) {}
+        }
+
+        private void handleAudioBindingEvent(String msg) {
+            if (!audioCaptureEnabled) {
+                return;
+            }
+            BiConsumer<Integer, short[]> consumer = globalAudioConsumer;
+            if (consumer == null) {
+                return;
+            }
+            try {
+                int pIdx = msg.indexOf("\"payload\":");
+                if (pIdx == -1) return;
+                int quoteStart = msg.indexOf("\"", pIdx + 10);
+                int quoteEnd = (quoteStart != -1) ? msg.indexOf("\"", quoteStart + 1) : -1;
+                if (quoteStart == -1 || quoteEnd <= quoteStart) return;
+
+                String base64 = msg.substring(quoteStart + 1, quoteEnd);
+                if (base64.isEmpty()) return;
+
+                byte[] bytes = Base64.getDecoder().decode(base64);
+                short[] pcm = PcmRingBuffer.decodeLePcm16(bytes);
+                if (pcm.length > 0) {
+                    consumer.accept(screenId, pcm);
+                }
+            } catch (Exception e) {
+                LOGGER.debug("Failed to handle audio binding event for screen #{}: {}", screenId, e.getMessage());
+            }
         }
 
         private class WebSocketListener implements WebSocket.Listener {
@@ -1598,10 +2108,20 @@ public class CdpBrowserEngine implements IBrowserEngine {
                         return null;
                     }
 
-                    Pattern p = Pattern.compile("\"id\":\\s*(\\d+)");
-                    Matcher m = p.matcher(fullMsg);
-                    if (m.find()) {
-                        int id = Integer.parseInt(m.group(1));
+                    // リアルタイム音声チャンクイベントの処理
+                    if (fullMsg.contains("\"Runtime.bindingCalled\"") && fullMsg.contains("\"__sbAudioChunk\"")) {
+                        handleAudioBindingEvent(fullMsg);
+                        ws.request(1);
+                        return null;
+                    }
+
+                    // ページ遷移後も現在のミュート・音声有効状態を維持
+                    if (fullMsg.contains("\"Page.domContentEventFired\"") || fullMsg.contains("\"Page.loadEventFired\"")) {
+                        setAudioCaptureEnabled(audioCaptureEnabled);
+                    }
+
+                    Integer id = extractRootResponseId(fullMsg);
+                    if (id != null) {
                         CompletableFuture<String> future = pendingResponses.remove(id);
                         if (future != null) {
                             future.complete(fullMsg);
@@ -1629,9 +2149,26 @@ public class CdpBrowserEngine implements IBrowserEngine {
 
     public static String escapeJson(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r");
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\\' -> sb.append("\\\\");
+                case '"'  -> sb.append("\\\"");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20 || c == '\u2028' || c == '\u2029') {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        return sb.toString();
     }
 }

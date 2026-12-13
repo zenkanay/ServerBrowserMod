@@ -1,8 +1,11 @@
 package com.serverbrowser.render;
 
 import net.minecraft.world.level.material.MapColor;
+
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
+import java.awt.image.SinglePixelPackedSampleModel;
+import java.awt.image.WritableRaster;
 
 /**
  * 超高速 RGB 5-5-5 パレット変換エンジン
@@ -92,19 +95,26 @@ public class MapColorPalette {
         int width = Math.min(128, image.getWidth());
         int height = Math.min(128, image.getHeight());
 
-        // TYPE_INT_RGB の場合はダイレクトバッファアクセス（ゼロコピー）
-        if (image.getType() == BufferedImage.TYPE_INT_RGB || image.getType() == BufferedImage.TYPE_INT_ARGB) {
-            int[] data = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
-            int scanline = image.getWidth();
-            int outIdx = 0;
+        // TYPE_INT_RGB / TYPE_INT_ARGB の場合はダイレクトバッファアクセス（サブイメージのオフセットも正確に考慮）
+        if ((image.getType() == BufferedImage.TYPE_INT_RGB || image.getType() == BufferedImage.TYPE_INT_ARGB)
+                && image.getRaster().getDataBuffer() instanceof DataBufferInt dataBuffer
+                && image.getRaster().getSampleModel() instanceof SinglePixelPackedSampleModel sampleModel) {
+            WritableRaster raster = image.getRaster();
+            int[] data = dataBuffer.getData();
+            int scanline = sampleModel.getScanlineStride();
+            int baseOffset = dataBuffer.getOffset()
+                - raster.getSampleModelTranslateY() * scanline
+                - raster.getSampleModelTranslateX();
+
             for (int y = 0; y < height; y++) {
-                int rowOffset = y * scanline;
+                int srcRow = baseOffset + y * scanline;
+                int dstRow = y * 128;
                 for (int x = 0; x < width; x++) {
-                    int rgb = data[rowOffset + x];
+                    int rgb = data[srcRow + x];
                     int r = (rgb >> 16) & 0xFF;
                     int g = (rgb >> 8) & 0xFF;
                     int b = rgb & 0xFF;
-                    result[outIdx++] = getNearestColor(r, g, b);
+                    result[dstRow + x] = getNearestColor(r, g, b);
                 }
             }
             return result;
@@ -113,12 +123,15 @@ public class MapColorPalette {
         // フォールバック
         int[] rgbArray = new int[128 * 128];
         image.getRGB(0, 0, width, height, rgbArray, 0, 128);
-        for (int i = 0; i < 128 * 128; i++) {
-            int rgb = rgbArray[i];
-            int r = (rgb >> 16) & 0xFF;
-            int g = (rgb >> 8) & 0xFF;
-            int b = rgb & 0xFF;
-            result[i] = getNearestColor(r, g, b);
+        for (int y = 0; y < height; y++) {
+            int row = y * 128;
+            for (int x = 0; x < width; x++) {
+                int rgb = rgbArray[row + x];
+                int r = (rgb >> 16) & 0xFF;
+                int g = (rgb >> 8) & 0xFF;
+                int b = rgb & 0xFF;
+                result[row + x] = getNearestColor(r, g, b);
+            }
         }
 
         return result;

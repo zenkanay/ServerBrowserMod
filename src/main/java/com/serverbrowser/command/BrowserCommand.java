@@ -2,11 +2,15 @@ package com.serverbrowser.command;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.DoubleArgumentType;
+import com.mojang.brigadier.arguments.FloatArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.serverbrowser.audio.AudioBridge;
 import com.serverbrowser.config.ServerBrowserConfig;
 import com.serverbrowser.display.DisplayManager;
 import com.serverbrowser.display.ScreenInstance;
+import com.serverbrowser.gui.BrowserDialogGui;
+import com.serverbrowser.i18n.ServerBrowserI18n;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
@@ -16,18 +20,32 @@ import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.server.permissions.PermissionLevel;
 import net.minecraft.server.players.NameAndId;
 
+import java.util.Locale;
 import java.util.Map;
 
 /**
- * プロフェッショナル仕様の洗練されたブラウザコマンド
- * 多言語 i18n、設定ファイル (config)、権限管理に完全対応
+ * ブラウザ操作コマンド (/browser)
+ * バニラクライアント対応の多言語 i18n、設定ファイル、権限管理に対応。
  */
 public class BrowserCommand {
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(
             Commands.literal("browser")
-                .executes(ctx -> showHelp(ctx.getSource(), false))
+                .executes(ctx -> {
+                    ServerPlayer player = ctx.getSource().getPlayer();
+                    if (player != null) {
+                        BrowserDialogGui.openForPlayer(player);
+                        return 1;
+                    }
+                    return showHelp(ctx.getSource(), false);
+                })
+                .then(Commands.literal("gui")
+                    .executes(ctx -> openGui(ctx.getSource()))
+                )
+                .then(Commands.literal("menu")
+                    .executes(ctx -> openGui(ctx.getSource()))
+                )
                 .then(Commands.literal("help")
                     .executes(ctx -> showHelp(ctx.getSource(), false))
                     .then(Commands.literal("op")
@@ -47,11 +65,11 @@ public class BrowserCommand {
                         )
                     )
                 )
-                // 2. 撤去: /browser destroy (手持ち画面の撤去)
+                // 2. 撤去: /browser destroy
                 .then(Commands.literal("destroy")
                     .executes(ctx -> destroyScreen(ctx.getSource()))
                 )
-                // 3. ホーム（初期サイトへ戻る）: /browser home
+                // 3. ホーム: /browser home
                 .then(Commands.literal("home")
                     .executes(ctx -> goHome(ctx.getSource()))
                 )
@@ -68,7 +86,7 @@ public class BrowserCommand {
                 .then(Commands.literal("reload")
                     .executes(ctx -> doReload(ctx.getSource()))
                 )
-                // 6. 戻る / 進む: /browser back, /browser forward
+                // 6. 戻る / 進む
                 .then(Commands.literal("back")
                     .executes(ctx -> doBack(ctx.getSource()))
                 )
@@ -95,7 +113,7 @@ public class BrowserCommand {
                         .executes(ctx -> pressBackspace(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "count")))
                     )
                 )
-                // 10. マウス操作: /browser click, /browser rclick, /browser dclick
+                // 10. マウス操作: /browser click, rclick, dclick
                 .then(Commands.literal("click")
                     .executes(ctx -> doClick(ctx.getSource()))
                 )
@@ -105,7 +123,7 @@ public class BrowserCommand {
                 .then(Commands.literal("dclick")
                     .executes(ctx -> doubleClick(ctx.getSource()))
                 )
-                // 11. ドラッグ操作 (つかむ / 離す): /browser drag
+                // 11. ドラッグ操作: /browser drag
                 .then(Commands.literal("drag")
                     .executes(ctx -> doToggleDrag(ctx.getSource()))
                 )
@@ -132,67 +150,85 @@ public class BrowserCommand {
                 .then(Commands.literal("wand")
                     .executes(ctx -> getWand(ctx.getSource()))
                 )
-                // 11. 一覧: /browser list
+                // 14. 一覧 (OP専用): /browser list
                 .then(Commands.literal("list")
+                    .requires(source -> source == null || checkOp(source))
                     .executes(ctx -> listScreens(ctx.getSource()))
                 )
-                // 12. 画面プロパティ詳細表示: /browser info
+                // 15. 詳細表示: /browser info
                 .then(Commands.literal("info")
                     .executes(ctx -> showScreenInfo(ctx.getSource()))
                 )
-                // 13. FPS 設定: /browser fps <値>
+                // 16. FPS 設定: /browser fps <値>
                 .then(Commands.literal("fps")
                     .then(Commands.argument("fps", IntegerArgumentType.integer(1, 120))
                         .executes(ctx -> setScreenFps(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "fps")))
                     )
                 )
-                // 14. 解像度スケール設定: /browser res <倍率>
+                // 17. 解像度スケール設定: /browser res <倍率>
                 .then(Commands.literal("res")
                     .then(Commands.argument("scale", DoubleArgumentType.doubleArg(0.001))
                         .executes(ctx -> setScreenScale(ctx.getSource(), DoubleArgumentType.getDouble(ctx, "scale")))
                     )
                 )
-                // 15. JPEG 画質設定: /browser quality <値>
+                // 18. JPEG 画質設定: /browser quality <値>
                 .then(Commands.literal("quality")
                     .then(Commands.argument("quality", IntegerArgumentType.integer(1, 100))
                         .executes(ctx -> setScreenQuality(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "quality")))
                     )
                 )
-                // 16. カーソル倍率設定: /browser cursor <倍率>
+                // 19. カーソル倍率設定: /browser cursor <倍率>
                 .then(Commands.literal("cursor")
                     .then(Commands.argument("scale", DoubleArgumentType.doubleArg(0.01, 100.0))
                         .executes(ctx -> setScreenCursor(ctx.getSource(), DoubleArgumentType.getDouble(ctx, "scale")))
                     )
                 )
+                // 20. 音声関連 (Simple Voice Chat 導入時): /browser volume, mute, audio, audio_dist
+                .then(Commands.literal("volume")
+                    .then(Commands.argument("volume", IntegerArgumentType.integer(0, 200))
+                        .executes(ctx -> setScreenVolume(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "volume")))
+                    )
+                )
+                .then(Commands.literal("mute")
+                    .executes(ctx -> toggleScreenMute(ctx.getSource()))
+                )
+                .then(Commands.literal("audio")
+                    .executes(ctx -> showScreenAudioStatus(ctx.getSource()))
+                    .then(Commands.literal("on")
+                        .executes(ctx -> setScreenAudioMuted(ctx.getSource(), false))
+                    )
+                    .then(Commands.literal("off")
+                        .executes(ctx -> setScreenAudioMuted(ctx.getSource(), true))
+                    )
+                )
+                .then(Commands.literal("audio_dist")
+                    .then(Commands.argument("distance", FloatArgumentType.floatArg(1.0f, 512.0f))
+                        .executes(ctx -> setScreenAudioDistance(ctx.getSource(), FloatArgumentType.getFloat(ctx, "distance")))
+                    )
+                )
 
                 // ==== OP専用コマンド ====
-                // 16. 付近画面強制撤去: /browser destroy_near (OP専用)
                 .then(Commands.literal("destroy_near")
                     .executes(ctx -> destroyNearScreen(ctx.getSource()))
                 )
-                // 17. ID指定強制撤去: /browser destroy_id <id> (OP専用)
                 .then(Commands.literal("destroy_id")
                     .then(Commands.argument("id", IntegerArgumentType.integer(1))
                         .executes(ctx -> destroyScreenById(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "id")))
                     )
                 )
-                // 18. 全画面完全リセット: /browser reset (OP専用)
                 .then(Commands.literal("reset")
                     .executes(ctx -> resetScreens(ctx.getSource()))
                 )
-                // 19. ID指定リモコン棒取得: /browser wand_id <id> (OP専用)
                 .then(Commands.literal("wand_id")
                     .then(Commands.argument("id", IntegerArgumentType.integer(1))
                         .executes(ctx -> getWandById(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "id")))
                     )
                 )
-                // 20. ID指定詳細表示: /browser info_id <id> (OP専用)
                 .then(Commands.literal("info_id")
                     .then(Commands.argument("id", IntegerArgumentType.integer(1))
                         .executes(ctx -> showScreenInfoById(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "id")))
                     )
                 )
-                // 21. ID指定FPS変更: /browser fps_id <id> <fps> (OP専用)
                 .then(Commands.literal("fps_id")
                     .then(Commands.argument("id", IntegerArgumentType.integer(1))
                         .then(Commands.argument("fps", IntegerArgumentType.integer(1, 120))
@@ -200,7 +236,6 @@ public class BrowserCommand {
                         )
                     )
                 )
-                // 22. ID指定解像度変更: /browser res_id <id> <scale> (OP専用)
                 .then(Commands.literal("res_id")
                     .then(Commands.argument("id", IntegerArgumentType.integer(1))
                         .then(Commands.argument("scale", DoubleArgumentType.doubleArg(0.001))
@@ -208,7 +243,6 @@ public class BrowserCommand {
                         )
                     )
                 )
-                // 23. ID指定品質変更: /browser quality_id <id> <quality> (OP専用)
                 .then(Commands.literal("quality_id")
                     .then(Commands.argument("id", IntegerArgumentType.integer(1))
                         .then(Commands.argument("quality", IntegerArgumentType.integer(1, 100))
@@ -216,7 +250,6 @@ public class BrowserCommand {
                         )
                     )
                 )
-                // 24. ID指定カーソル倍率変更: /browser cursor_id <id> <scale> (OP専用)
                 .then(Commands.literal("cursor_id")
                     .then(Commands.argument("id", IntegerArgumentType.integer(1))
                         .then(Commands.argument("scale", DoubleArgumentType.doubleArg(0.01, 100.0))
@@ -224,7 +257,6 @@ public class BrowserCommand {
                         )
                     )
                 )
-                // 24. サーバー上限設定: /browser max_fps, max_res, max_quality (OP専用)
                 .then(Commands.literal("max_fps")
                     .then(Commands.argument("fps", IntegerArgumentType.integer(1, 120))
                         .executes(ctx -> setServerMaxFps(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "fps")))
@@ -240,52 +272,104 @@ public class BrowserCommand {
                         .executes(ctx -> setServerMaxQuality(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "quality")))
                     )
                 )
+                .then(Commands.literal("volume_id")
+                    .then(Commands.argument("id", IntegerArgumentType.integer(1))
+                        .then(Commands.argument("volume", IntegerArgumentType.integer(0, 200))
+                            .executes(ctx -> setScreenVolumeById(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "id"), IntegerArgumentType.getInteger(ctx, "volume")))
+                        )
+                    )
+                )
+                .then(Commands.literal("audio_id")
+                    .then(Commands.argument("id", IntegerArgumentType.integer(1))
+                        .then(Commands.literal("on")
+                            .executes(ctx -> setScreenAudioMutedById(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "id"), false))
+                        )
+                        .then(Commands.literal("off")
+                            .executes(ctx -> setScreenAudioMutedById(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "id"), true))
+                        )
+                    )
+                )
+                .then(Commands.literal("audio_dist_id")
+                    .then(Commands.argument("id", IntegerArgumentType.integer(1))
+                        .then(Commands.argument("distance", FloatArgumentType.floatArg(1.0f, 512.0f))
+                            .executes(ctx -> setScreenAudioDistanceById(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "id"), FloatArgumentType.getFloat(ctx, "distance")))
+                        )
+                    )
+                )
+                .then(Commands.literal("max_audio_dist")
+                    .then(Commands.argument("distance", FloatArgumentType.floatArg(1.0f, 512.0f))
+                        .executes(ctx -> setServerMaxAudioDistance(ctx.getSource(), FloatArgumentType.getFloat(ctx, "distance")))
+                    )
+                )
         );
     }
 
-    private static int showHelp(CommandSourceStack source, boolean showOp) {
+    private static int openGui(CommandSourceStack source) {
+        try {
+            ServerPlayer player = source.getPlayerOrException();
+            BrowserDialogGui.openForPlayer(player);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    public static int showHelp(CommandSourceStack source, boolean showOp) {
         ServerPlayer player = source.getPlayer();
         boolean isOp = isOperator(source, player);
 
         if (showOp) {
             if (!isOp) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.op_title"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.destroy_near"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.destroy_id"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.reset"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.wand_id"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.info_id"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.fps_id"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.res_id"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.quality_id"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.cursor_id"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.max_fps"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.max_res"), false);
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.max_quality"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.op_title"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.op_list"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.destroy_near"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.destroy_id"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.reset"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.wand_id"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.info_id"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.fps_id"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.res_id"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.quality_id"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.cursor_id"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.audio_id"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.max_fps"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.max_res"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.max_quality"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.max_audio_dist"), false);
             return 1;
         }
 
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.title"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.create"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.destroy"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.open"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.navigation"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.input"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.mouse"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.wand"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.settings"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.cursor"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.list"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.controls_title"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.controls_right"), false);
-        source.sendSuccess(() -> Component.translatable("serverbrowser.help.controls_left"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.title"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.gui"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.create"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.destroy"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.open"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.navigation"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.input"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.mouse"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.wand"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.settings"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.cursor"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.audio"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.list"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.controls_title"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.controls_right"), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.controls_left"), false);
         if (isOp) {
-            source.sendSuccess(() -> Component.translatable("serverbrowser.help.op_hint"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.help.op_hint"), false);
         }
         return 1;
+    }
+
+    public static boolean isOperator(ServerPlayer player) {
+        if (player == null) {
+            return false;
+        }
+        return isOperator(player.createCommandSourceStack(), player);
     }
 
     private static boolean isOperator(CommandSourceStack source, ServerPlayer player) {
@@ -305,7 +389,11 @@ public class BrowserCommand {
         if (source.getEntity() instanceof ServerPlayer player) {
             return isOperator(source, player);
         }
-        return true; // サーバーコンソール等は常に管理者権限
+        return true;
+    }
+
+    private static String fmt2(double v) {
+        return String.format(Locale.ROOT, "%.2f", v);
     }
 
     private static int createScreen(CommandSourceStack source, int width, int height) {
@@ -313,27 +401,24 @@ public class BrowserCommand {
             ServerPlayer player = source.getPlayerOrException();
             ServerBrowserConfig config = ServerBrowserConfig.get();
 
-            // 権限チェック (OP必須設定の場合)
             if (config.requireOpToCreate && !isOperator(source, player)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
 
-            // 最大サイズチェック
             if (width > config.maxDisplayWidth || height > config.maxDisplayHeight) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.max_size", config.maxDisplayWidth, config.maxDisplayHeight));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.max_size", config.maxDisplayWidth, config.maxDisplayHeight));
                 return 0;
             }
 
-            // 最大画面数チェック
             if (DisplayManager.getInstance().getAllScreens().size() >= config.maxTotalScreens) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.max_screens", config.maxTotalScreens));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.max_screens", config.maxTotalScreens));
                 return 0;
             }
 
             ScreenInstance screen = DisplayManager.getInstance().createScreen(player, width, height);
 
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.created", screen.getId(), width, height), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.created", screen.getId(), width, height), false);
 
             String initialUrl = config.defaultUrl != null && !config.defaultUrl.isEmpty() ? config.defaultUrl : "https://www.google.com";
             DisplayManager.getInstance().navigateScreen(screen, initialUrl, player, source.getServer());
@@ -359,7 +444,7 @@ public class BrowserCommand {
         try {
             ServerPlayer player = source.getPlayerOrException();
             if (!isOperator(source, player)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
             boolean success = DisplayManager.getInstance().removeNearestScreen(player, source.getServer());
@@ -372,12 +457,12 @@ public class BrowserCommand {
 
     private static int destroyScreenById(CommandSourceStack source, int id) {
         try {
-            ServerPlayer player = source.getPlayerOrException();
-            if (!isOperator(source, player)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+            if (!checkOp(source)) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
-            boolean success = DisplayManager.getInstance().destroyScreenById(id, player, source.getServer());
+            ServerPlayer player = source.getPlayer();
+            boolean success = DisplayManager.getInstance().destroyScreenById(id, player, source, source.getServer());
             return success ? 1 : 0;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));
@@ -387,12 +472,12 @@ public class BrowserCommand {
 
     private static int resetScreens(CommandSourceStack source) {
         try {
-            ServerPlayer player = source.getPlayerOrException();
-            if (!isOperator(source, player)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+            if (!checkOp(source)) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
-            boolean success = DisplayManager.getInstance().resetAllScreens(player, source.getServer());
+            ServerPlayer player = source.getPlayer();
+            boolean success = DisplayManager.getInstance().resetAllScreens(player, source, source.getServer());
             return success ? 1 : 0;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));
@@ -403,7 +488,7 @@ public class BrowserCommand {
     private static int goHome(CommandSourceStack source) {
         try {
             ServerPlayer player = source.getPlayerOrException();
-            String homeUrl = com.serverbrowser.config.ServerBrowserConfig.get().defaultUrl;
+            String homeUrl = ServerBrowserConfig.get().defaultUrl;
             if (homeUrl == null || homeUrl.isEmpty()) {
                 homeUrl = "https://www.google.com";
             }
@@ -548,27 +633,33 @@ public class BrowserCommand {
     }
 
     private static int listScreens(CommandSourceStack source) {
+        if (!checkOp(source)) {
+            source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
+            return 0;
+        }
         Map<Integer, ScreenInstance> screens = DisplayManager.getInstance().getAllScreens();
         ServerBrowserConfig config = ServerBrowserConfig.get();
         if (screens.isEmpty()) {
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.no_screens"), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.no_screens"), false);
             return 1;
         }
 
-        source.sendSuccess(() -> Component.translatable(
+        source.sendSuccess(() -> ServerBrowserI18n.tr(
+            source,
             "serverbrowser.msg.list_header", screens.size(),
-            String.format("%.2f", config.maxScale), config.maxFps, config.maxQuality
+            fmt2(config.maxScale), config.maxFps, config.maxQuality
         ), false);
 
         for (ScreenInstance s : screens.values()) {
-            source.sendSuccess(() -> Component.translatable(
+            source.sendSuccess(() -> ServerBrowserI18n.tr(
+                source,
                 "serverbrowser.msg.list_item",
                 s.getId(),
                 s.getWidthTiles(),
                 s.getHeightTiles(),
                 s.getRenderWidth(),
                 s.getRenderHeight(),
-                String.format("%.2f", s.getScale()),
+                fmt2(s.getScale()),
                 s.getFps(),
                 s.getQuality(),
                 s.getCurrentTarget()
@@ -582,7 +673,7 @@ public class BrowserCommand {
             ServerPlayer player = source.getPlayerOrException();
             ScreenInstance screen = DisplayManager.getInstance().getHeldScreen(player);
             if (screen == null) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.hold_wand_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.hold_wand_required"));
                 return 0;
             }
             displayScreenInfo(source, screen);
@@ -596,12 +687,12 @@ public class BrowserCommand {
     private static int showScreenInfoById(CommandSourceStack source, int id) {
         try {
             if (!checkOp(source)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
             ScreenInstance screen = DisplayManager.getInstance().getScreen(id);
             if (screen == null) {
-                source.sendFailure(Component.literal("§c[ServerBrowser] 画面 #" + id + " は存在しません。"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.screen_not_found", id));
                 return 0;
             }
             displayScreenInfo(source, screen);
@@ -615,39 +706,52 @@ public class BrowserCommand {
     private static void displayScreenInfo(CommandSourceStack source, ScreenInstance screen) {
         ServerBrowserConfig config = ServerBrowserConfig.get();
         int totalTiles = screen.getWidthTiles() * screen.getHeightTiles();
-        String rawDim = screen.getLevel().dimension().toString();
-        String dimension = rawDim.contains("/") ? rawDim.substring(rawDim.lastIndexOf('/') + 1).replace("]", "").trim() : rawDim;
+        String dimension = screen.getLevel().dimension().identifier().toString();
         BlockPos pos = screen.getOriginWallPos();
 
-        source.sendSuccess(() -> Component.translatable("serverbrowser.msg.info_header", screen.getId()), false);
-        source.sendSuccess(() -> Component.translatable(
+        source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.info_header", screen.getId()), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(
+            source,
             "serverbrowser.msg.info_size",
             screen.getWidthTiles(), screen.getHeightTiles(), totalTiles, screen.getFacing().getName()
         ), false);
-        source.sendSuccess(() -> Component.translatable(
+        source.sendSuccess(() -> ServerBrowserI18n.tr(
+            source,
             "serverbrowser.msg.info_resolution",
-            String.format("%.2f", screen.getScale()),
+            fmt2(screen.getScale()),
             screen.getRenderWidth(), screen.getRenderHeight(),
             screen.getPixelWidth(), screen.getPixelHeight()
         ), false);
-        source.sendSuccess(() -> Component.translatable(
+        source.sendSuccess(() -> ServerBrowserI18n.tr(
+            source,
             "serverbrowser.msg.info_cursor",
-            String.format("%.2f", screen.getCursorScale()),
-            String.format("%.2f", screen.getEffectiveCursorScale())
+            fmt2(screen.getCursorScale()),
+            fmt2(screen.getEffectiveCursorScale())
         ), false);
-        source.sendSuccess(() -> Component.translatable(
+        source.sendSuccess(() -> ServerBrowserI18n.tr(
+            source,
             "serverbrowser.msg.info_fps",
             screen.getFps(), config.maxFps
         ), false);
-        source.sendSuccess(() -> Component.translatable(
+        source.sendSuccess(() -> ServerBrowserI18n.tr(
+            source,
             "serverbrowser.msg.info_quality",
             screen.getQuality(), config.maxQuality
         ), false);
-        source.sendSuccess(() -> Component.translatable(
+        String svcBackend = AudioBridge.isAvailable() ? "Simple Voice Chat" : "OFF (Video Only)";
+        String muteState = screen.isAudioMuted() ? "MUTED" : "ON";
+        source.sendSuccess(() -> ServerBrowserI18n.tr(
+            source,
+            "serverbrowser.msg.info_audio",
+            svcBackend, muteState, screen.getVolume(), Math.round(screen.getAudioDistance())
+        ), false);
+        source.sendSuccess(() -> ServerBrowserI18n.tr(
+            source,
             "serverbrowser.msg.info_url",
             screen.getCurrentTarget() != null ? screen.getCurrentTarget() : "about:blank"
         ), false);
-        source.sendSuccess(() -> Component.translatable(
+        source.sendSuccess(() -> ServerBrowserI18n.tr(
+            source,
             "serverbrowser.msg.info_pos",
             dimension, pos.getX(), pos.getY(), pos.getZ()
         ), false);
@@ -668,7 +772,7 @@ public class BrowserCommand {
         try {
             ServerPlayer player = source.getPlayerOrException();
             if (!isOperator(source, player)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
             boolean success = DisplayManager.getInstance().reacquireWand(player, id);
@@ -679,24 +783,23 @@ public class BrowserCommand {
         }
     }
 
-    // --- FPS コマンド ---
     private static int setScreenFps(CommandSourceStack source, int fps) {
         try {
             ServerPlayer player = source.getPlayerOrException();
             ScreenInstance screen = DisplayManager.getInstance().getHeldScreen(player);
             if (screen == null) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.hold_wand_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.hold_wand_required"));
                 return 0;
             }
 
             ServerBrowserConfig config = ServerBrowserConfig.get();
             if (fps > config.maxFps) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.fps_limit_exceeded", fps, config.maxFps));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.fps_limit_exceeded", fps, config.maxFps));
                 return 0;
             }
 
             DisplayManager.getInstance().updateScreenProperties(screen, fps, null, null, source.getServer());
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.fps_changed", screen.getId(), fps), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.fps_changed", screen.getId(), fps), false);
             return 1;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));
@@ -707,24 +810,24 @@ public class BrowserCommand {
     private static int setScreenFpsById(CommandSourceStack source, int id, int fps) {
         try {
             if (!checkOp(source)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
 
             ScreenInstance screen = DisplayManager.getInstance().getScreen(id);
             if (screen == null) {
-                source.sendFailure(Component.literal("§c[ServerBrowser] 画面 #" + id + " は存在しません。"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.screen_not_found", id));
                 return 0;
             }
 
             ServerBrowserConfig config = ServerBrowserConfig.get();
             if (fps > config.maxFps) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.fps_limit_exceeded", fps, config.maxFps));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.fps_limit_exceeded", fps, config.maxFps));
                 return 0;
             }
 
             DisplayManager.getInstance().updateScreenProperties(screen, fps, null, null, source.getServer());
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.fps_changed", screen.getId(), fps), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.fps_changed", screen.getId(), fps), false);
             return 1;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));
@@ -732,24 +835,23 @@ public class BrowserCommand {
         }
     }
 
-    // --- JPEG 画質コマンド ---
     private static int setScreenQuality(CommandSourceStack source, int quality) {
         try {
             ServerPlayer player = source.getPlayerOrException();
             ScreenInstance screen = DisplayManager.getInstance().getHeldScreen(player);
             if (screen == null) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.hold_wand_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.hold_wand_required"));
                 return 0;
             }
 
             ServerBrowserConfig config = ServerBrowserConfig.get();
             if (quality > config.maxQuality) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.quality_limit_exceeded", quality, config.maxQuality));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.quality_limit_exceeded", quality, config.maxQuality));
                 return 0;
             }
 
             DisplayManager.getInstance().updateScreenProperties(screen, null, quality, null, source.getServer());
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.quality_changed", screen.getId(), quality), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.quality_changed", screen.getId(), quality), false);
             return 1;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));
@@ -760,24 +862,24 @@ public class BrowserCommand {
     private static int setScreenQualityById(CommandSourceStack source, int id, int quality) {
         try {
             if (!checkOp(source)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
 
             ScreenInstance screen = DisplayManager.getInstance().getScreen(id);
             if (screen == null) {
-                source.sendFailure(Component.literal("§c[ServerBrowser] 画面 #" + id + " は存在しません。"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.screen_not_found", id));
                 return 0;
             }
 
             ServerBrowserConfig config = ServerBrowserConfig.get();
             if (quality > config.maxQuality) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.quality_limit_exceeded", quality, config.maxQuality));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.quality_limit_exceeded", quality, config.maxQuality));
                 return 0;
             }
 
             DisplayManager.getInstance().updateScreenProperties(screen, null, quality, null, source.getServer());
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.quality_changed", screen.getId(), quality), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.quality_changed", screen.getId(), quality), false);
             return 1;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));
@@ -785,25 +887,24 @@ public class BrowserCommand {
         }
     }
 
-    // --- 解像度スケールコマンド ---
     private static int setScreenScale(CommandSourceStack source, double rawScale) {
         try {
             ServerPlayer player = source.getPlayerOrException();
             ScreenInstance screen = DisplayManager.getInstance().getHeldScreen(player);
             if (screen == null) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.hold_wand_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.hold_wand_required"));
                 return 0;
             }
 
-            double scale = Math.round(rawScale * 100.0) / 100.0;
+            double scale = Math.max(0.001, Math.round(rawScale * 1000.0) / 1000.0);
             ServerBrowserConfig config = ServerBrowserConfig.get();
-            if (scale > config.maxScale + 0.001) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.scale_limit_exceeded", String.format("%.2f", scale), String.format("%.2f", config.maxScale)));
+            if (scale > config.maxScale + 0.0005) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.scale_limit_exceeded", fmt2(scale), fmt2(config.maxScale)));
                 return 0;
             }
 
             DisplayManager.getInstance().updateScreenProperties(screen, null, null, scale, source.getServer());
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.scale_changed", screen.getId(), String.format("%.2f", scale), screen.getRenderWidth(), screen.getRenderHeight()), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.scale_changed", screen.getId(), fmt2(scale), screen.getRenderWidth(), screen.getRenderHeight()), false);
             return 1;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));
@@ -814,25 +915,25 @@ public class BrowserCommand {
     private static int setScreenScaleById(CommandSourceStack source, int id, double rawScale) {
         try {
             if (!checkOp(source)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
 
             ScreenInstance screen = DisplayManager.getInstance().getScreen(id);
             if (screen == null) {
-                source.sendFailure(Component.literal("§c[ServerBrowser] 画面 #" + id + " は存在しません。"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.screen_not_found", id));
                 return 0;
             }
 
-            double scale = Math.round(rawScale * 100.0) / 100.0;
+            double scale = Math.max(0.001, Math.round(rawScale * 1000.0) / 1000.0);
             ServerBrowserConfig config = ServerBrowserConfig.get();
-            if (scale > config.maxScale + 0.001) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.scale_limit_exceeded", String.format("%.2f", scale), String.format("%.2f", config.maxScale)));
+            if (scale > config.maxScale + 0.0005) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.scale_limit_exceeded", fmt2(scale), fmt2(config.maxScale)));
                 return 0;
             }
 
             DisplayManager.getInstance().updateScreenProperties(screen, null, null, scale, source.getServer());
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.scale_changed", screen.getId(), String.format("%.2f", scale), screen.getRenderWidth(), screen.getRenderHeight()), false);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.scale_changed", screen.getId(), fmt2(scale), screen.getRenderWidth(), screen.getRenderHeight()), false);
             return 1;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));
@@ -840,28 +941,28 @@ public class BrowserCommand {
         }
     }
 
-    // --- カーソル倍率コマンド ---
     private static int setScreenCursor(CommandSourceStack source, double rawScale) {
         try {
             ServerPlayer player = source.getPlayerOrException();
             ScreenInstance screen = DisplayManager.getInstance().getHeldScreen(player);
             if (screen == null) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.hold_wand_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.hold_wand_required"));
                 return 0;
             }
 
             double scale = Math.round(rawScale * 100.0) / 100.0;
             if (scale < 0.01 || scale > 100.0) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.cursor_limit_exceeded", String.format("%.2f", scale)));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.cursor_limit_exceeded", fmt2(scale)));
                 return 0;
             }
 
             DisplayManager.getInstance().updateScreenCursor(screen, scale, source.getServer());
-            source.sendSuccess(() -> Component.translatable(
+            source.sendSuccess(() -> ServerBrowserI18n.tr(
+                source,
                 "serverbrowser.msg.cursor_changed",
                 screen.getId(),
-                String.format("%.2f", scale),
-                String.format("%.2f", screen.getEffectiveCursorScale())
+                fmt2(scale),
+                fmt2(screen.getEffectiveCursorScale())
             ), false);
             return 1;
         } catch (Exception e) {
@@ -873,28 +974,29 @@ public class BrowserCommand {
     private static int setScreenCursorById(CommandSourceStack source, int id, double rawScale) {
         try {
             if (!checkOp(source)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
 
             ScreenInstance screen = DisplayManager.getInstance().getScreen(id);
             if (screen == null) {
-                source.sendFailure(Component.literal("§c[ServerBrowser] 画面 #" + id + " は存在しません。"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.screen_not_found", id));
                 return 0;
             }
 
             double scale = Math.round(rawScale * 100.0) / 100.0;
             if (scale < 0.01 || scale > 100.0) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.cursor_limit_exceeded", String.format("%.2f", scale)));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.cursor_limit_exceeded", fmt2(scale)));
                 return 0;
             }
 
             DisplayManager.getInstance().updateScreenCursor(screen, scale, source.getServer());
-            source.sendSuccess(() -> Component.translatable(
+            source.sendSuccess(() -> ServerBrowserI18n.tr(
+                source,
                 "serverbrowser.msg.cursor_changed",
                 screen.getId(),
-                String.format("%.2f", scale),
-                String.format("%.2f", screen.getEffectiveCursorScale())
+                fmt2(scale),
+                fmt2(screen.getEffectiveCursorScale())
             ), false);
             return 1;
         } catch (Exception e) {
@@ -903,11 +1005,10 @@ public class BrowserCommand {
         }
     }
 
-    // --- サーバー全体の最大上限設定 (OP専用) ---
     private static int setServerMaxFps(CommandSourceStack source, int fps) {
         try {
             if (!checkOp(source)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
 
@@ -915,7 +1016,7 @@ public class BrowserCommand {
             config.maxFps = Math.max(1, Math.min(120, fps));
             ServerBrowserConfig.save();
 
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.max_fps_set", config.maxFps), true);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.max_fps_set", config.maxFps), true);
             return 1;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));
@@ -926,7 +1027,7 @@ public class BrowserCommand {
     private static int setServerMaxQuality(CommandSourceStack source, int quality) {
         try {
             if (!checkOp(source)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
 
@@ -934,7 +1035,7 @@ public class BrowserCommand {
             config.maxQuality = Math.max(1, Math.min(100, quality));
             ServerBrowserConfig.save();
 
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.max_quality_set", config.maxQuality), true);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.max_quality_set", config.maxQuality), true);
             return 1;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));
@@ -945,16 +1046,212 @@ public class BrowserCommand {
     private static int setServerMaxScale(CommandSourceStack source, double rawScale) {
         try {
             if (!checkOp(source)) {
-                source.sendFailure(Component.translatable("serverbrowser.msg.op_required"));
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
                 return 0;
             }
 
-            double scale = Math.round(rawScale * 1000.0) / 1000.0;
+            double scale = Math.max(0.001, Math.round(rawScale * 1000.0) / 1000.0);
             ServerBrowserConfig config = ServerBrowserConfig.get();
-            config.maxScale = Math.max(0.001, scale);
+            config.maxScale = scale;
             ServerBrowserConfig.save();
 
-            source.sendSuccess(() -> Component.translatable("serverbrowser.msg.max_scale_set", String.format("%.2f", config.maxScale)), true);
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.max_scale_set", fmt2(config.maxScale)), true);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    // --- 音声コマンド (Simple Voice Chat 任意連携) ---
+    private static void warnIfVoicechatUnavailable(CommandSourceStack source) {
+        if (!AudioBridge.isAvailable()) {
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.voicechat_not_installed"), false);
+        }
+    }
+
+    private static int showScreenAudioStatus(CommandSourceStack source) {
+        try {
+            ServerPlayer player = source.getPlayerOrException();
+            ScreenInstance screen = DisplayManager.getInstance().getHeldScreen(player);
+            if (screen == null) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.hold_wand_required"));
+                return 0;
+            }
+            String svcBackend = AudioBridge.isAvailable() ? "Simple Voice Chat" : "OFF (Video Only)";
+            String muteState = screen.isAudioMuted() ? "MUTED" : "ON";
+            source.sendSuccess(() -> ServerBrowserI18n.tr(
+                source,
+                "serverbrowser.msg.audio_status",
+                screen.getId(), svcBackend, muteState, screen.getVolume(), Math.round(screen.getAudioDistance())
+            ), false);
+            warnIfVoicechatUnavailable(source);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int setScreenVolume(CommandSourceStack source, int volume) {
+        try {
+            ServerPlayer player = source.getPlayerOrException();
+            ScreenInstance screen = DisplayManager.getInstance().getHeldScreen(player);
+            if (screen == null) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.hold_wand_required"));
+                return 0;
+            }
+            DisplayManager.getInstance().updateScreenAudio(screen, volume, null, null, source.getServer());
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.volume_changed", screen.getId(), screen.getVolume()), false);
+            warnIfVoicechatUnavailable(source);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int setScreenVolumeById(CommandSourceStack source, int id, int volume) {
+        try {
+            if (!checkOp(source)) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
+                return 0;
+            }
+            ScreenInstance screen = DisplayManager.getInstance().getScreen(id);
+            if (screen == null) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.screen_not_found", id));
+                return 0;
+            }
+            DisplayManager.getInstance().updateScreenAudio(screen, volume, null, null, source.getServer());
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.volume_changed", screen.getId(), screen.getVolume()), false);
+            warnIfVoicechatUnavailable(source);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int toggleScreenMute(CommandSourceStack source) {
+        try {
+            ServerPlayer player = source.getPlayerOrException();
+            ScreenInstance screen = DisplayManager.getInstance().getHeldScreen(player);
+            if (screen == null) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.hold_wand_required"));
+                return 0;
+            }
+            boolean nextMuted = !screen.isAudioMuted();
+            DisplayManager.getInstance().updateScreenAudio(screen, null, nextMuted, null, source.getServer());
+            String key = nextMuted ? "serverbrowser.msg.audio_muted" : "serverbrowser.msg.audio_unmuted";
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, key, screen.getId()), false);
+            warnIfVoicechatUnavailable(source);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int setScreenAudioMuted(CommandSourceStack source, boolean muted) {
+        try {
+            ServerPlayer player = source.getPlayerOrException();
+            ScreenInstance screen = DisplayManager.getInstance().getHeldScreen(player);
+            if (screen == null) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.hold_wand_required"));
+                return 0;
+            }
+            DisplayManager.getInstance().updateScreenAudio(screen, null, muted, null, source.getServer());
+            String key = muted ? "serverbrowser.msg.audio_muted" : "serverbrowser.msg.audio_unmuted";
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, key, screen.getId()), false);
+            warnIfVoicechatUnavailable(source);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int setScreenAudioMutedById(CommandSourceStack source, int id, boolean muted) {
+        try {
+            if (!checkOp(source)) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
+                return 0;
+            }
+            ScreenInstance screen = DisplayManager.getInstance().getScreen(id);
+            if (screen == null) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.screen_not_found", id));
+                return 0;
+            }
+            DisplayManager.getInstance().updateScreenAudio(screen, null, muted, null, source.getServer());
+            String key = muted ? "serverbrowser.msg.audio_muted" : "serverbrowser.msg.audio_unmuted";
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, key, screen.getId()), false);
+            warnIfVoicechatUnavailable(source);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int setScreenAudioDistance(CommandSourceStack source, float distance) {
+        try {
+            ServerPlayer player = source.getPlayerOrException();
+            ScreenInstance screen = DisplayManager.getInstance().getHeldScreen(player);
+            if (screen == null) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.hold_wand_required"));
+                return 0;
+            }
+            ServerBrowserConfig config = ServerBrowserConfig.get();
+            if (distance > config.maxAudioDistance) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.audio_dist_limit_exceeded", Math.round(distance), Math.round(config.maxAudioDistance)));
+                return 0;
+            }
+            DisplayManager.getInstance().updateScreenAudio(screen, null, null, distance, source.getServer());
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.audio_dist_changed", screen.getId(), Math.round(screen.getAudioDistance())), false);
+            warnIfVoicechatUnavailable(source);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int setScreenAudioDistanceById(CommandSourceStack source, int id, float distance) {
+        try {
+            if (!checkOp(source)) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
+                return 0;
+            }
+            ScreenInstance screen = DisplayManager.getInstance().getScreen(id);
+            if (screen == null) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.screen_not_found", id));
+                return 0;
+            }
+            ServerBrowserConfig config = ServerBrowserConfig.get();
+            if (distance > config.maxAudioDistance) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.audio_dist_limit_exceeded", Math.round(distance), Math.round(config.maxAudioDistance)));
+                return 0;
+            }
+            DisplayManager.getInstance().updateScreenAudio(screen, null, null, distance, source.getServer());
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.audio_dist_changed", screen.getId(), Math.round(screen.getAudioDistance())), false);
+            warnIfVoicechatUnavailable(source);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int setServerMaxAudioDistance(CommandSourceStack source, float distance) {
+        try {
+            if (!checkOp(source)) {
+                source.sendFailure(ServerBrowserI18n.tr(source, "serverbrowser.msg.op_required"));
+                return 0;
+            }
+            ServerBrowserConfig config = ServerBrowserConfig.get();
+            config.maxAudioDistance = Math.max(1.0f, Math.min(512.0f, distance));
+            ServerBrowserConfig.save();
+            source.sendSuccess(() -> ServerBrowserI18n.tr(source, "serverbrowser.msg.max_audio_dist_set", Math.round(config.maxAudioDistance)), true);
             return 1;
         } catch (Exception e) {
             source.sendFailure(Component.literal("Error: " + e.getMessage()));

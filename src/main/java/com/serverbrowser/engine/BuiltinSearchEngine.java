@@ -15,20 +15,28 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class BuiltinSearchEngine implements IBrowserEngine {
     private static final Logger LOGGER = LoggerFactory.getLogger(BuiltinSearchEngine.class);
 
-    private final Map<String, BufferedImage> pageCache = new ConcurrentHashMap<>();
-    private final Map<String, List<SearchResult>> resultsCache = new ConcurrentHashMap<>();
-    private final Map<String, BufferedImage> imageCache = new ConcurrentHashMap<>();
+    private static <K, V> Map<K, V> createLruCache(int maxEntries) {
+        return Collections.synchronizedMap(new LinkedHashMap<K, V>(maxEntries + 1, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+                return size() > maxEntries;
+            }
+        });
+    }
+
+    private final Map<String, BufferedImage> pageCache = createLruCache(20);
+    private final Map<String, List<SearchResult>> resultsCache = createLruCache(32);
+    private final Map<String, BufferedImage> imageCache = createLruCache(30);
 
     @Override
     public BufferedImage renderPage(String target, int width, int height, int scrollY) throws Exception {
-        String trimmed = target.trim();
+        String trimmed = target != null ? target.trim() : "";
         String cacheKey = trimmed + "_" + width;
 
         BufferedImage fullDoc = pageCache.get(cacheKey);
@@ -41,12 +49,12 @@ public class BuiltinSearchEngine implements IBrowserEngine {
         BufferedImage view = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
         Graphics2D g = view.createGraphics();
 
-        int sy = Math.min(scrollY, Math.max(0, fullDoc.getHeight() - height));
+        int sy = Math.max(0, Math.min(scrollY, Math.max(0, fullDoc.getHeight() - height)));
         int sh = Math.min(height, fullDoc.getHeight() - sy);
         int sw = Math.min(width, fullDoc.getWidth());
 
         if (sw > 0 && sh > 0) {
-            g.drawImage(fullDoc.getSubimage(0, sy, sw, sh), 0, 0, width, height, null);
+            g.drawImage(fullDoc, 0, 0, width, height, 0, sy, sw, sy + sh, null);
         }
         g.dispose();
 
@@ -54,6 +62,7 @@ public class BuiltinSearchEngine implements IBrowserEngine {
     }
 
     public List<SearchResult> getCachedResults(String query) {
+        if (query == null) return Collections.emptyList();
         return resultsCache.getOrDefault(query.trim(), Collections.emptyList());
     }
 
@@ -129,24 +138,20 @@ public class BuiltinSearchEngine implements IBrowserEngine {
             g.setColor(new Color(230, 233, 238));
             g.drawRoundRect(paddingLeft - 5, currentY - 14, contentWidth + 10, 68, 8, 8);
 
-            // ファビコン風アイコン (地球マーク 🌐 または 📄)
             g.setColor(new Color(66, 133, 244));
             g.setFont(new Font("SansSerif", Font.PLAIN, 11));
             g.drawString("🌐", paddingLeft, currentY + 1);
 
-            // URL
             g.setColor(new Color(60, 64, 67));
             g.setFont(new Font("SansSerif", Font.PLAIN, 9));
             String displayUrl = item.url.length() > 50 ? item.url.substring(0, 50) + "..." : item.url;
             g.drawString(displayUrl, paddingLeft + 16, currentY);
 
-            // タイトル
             g.setColor(new Color(26, 13, 171));
             g.setFont(new Font("SansSerif", Font.BOLD, 13));
             String displayTitle = item.title.length() > 38 ? item.title.substring(0, 38) + "..." : item.title;
             g.drawString((i + 1) + ". " + displayTitle, paddingLeft, currentY + 18);
 
-            // スニペット
             g.setColor(new Color(77, 81, 86));
             g.setFont(new Font("SansSerif", Font.PLAIN, 11));
             String displaySnippet = item.snippet.length() > 65 ? item.snippet.substring(0, 65) + "..." : item.snippet;
@@ -162,7 +167,6 @@ public class BuiltinSearchEngine implements IBrowserEngine {
         g.setColor(Color.WHITE);
         g.fillRect(0, 0, width, docHeight);
 
-        // ブラウザ上部アドレスバー
         int barHeight = 40;
         g.setColor(new Color(240, 243, 246));
         g.fillRect(0, 0, width, barHeight);
@@ -174,7 +178,7 @@ public class BuiltinSearchEngine implements IBrowserEngine {
         g.drawString("◀  ▶  ⟳", 10, 24);
 
         int urlX = 80;
-        int urlW = width - urlX - 15;
+        int urlW = Math.max(40, width - urlX - 15);
         g.setColor(Color.WHITE);
         g.fillRoundRect(urlX, 8, urlW, 24, 12, 12);
         g.setColor(new Color(200, 205, 210));
@@ -185,13 +189,11 @@ public class BuiltinSearchEngine implements IBrowserEngine {
         String displayUrl = fullUrl.length() > 45 ? fullUrl.substring(0, 45) + "..." : fullUrl;
         g.drawString("🔒 " + displayUrl, urlX + 10, 24);
 
-        // Webページ本文と画像のフェッチ
         WebPageContent content = fetchWebpage(fullUrl);
 
         int curY = barHeight + 30;
         int padding = 25;
 
-        // ページタイトル
         g.setColor(new Color(32, 33, 36));
         g.setFont(new Font("SansSerif", Font.BOLD, 18));
         g.drawString(content.title, padding, curY);
@@ -200,13 +202,11 @@ public class BuiltinSearchEngine implements IBrowserEngine {
         g.setColor(new Color(225, 228, 232));
         g.drawLine(padding, curY - 10, width - padding, curY - 10);
 
-        // 【画像レンダリング】取得された画像を美麗に配置
         if (!content.images.isEmpty()) {
             BufferedImage mainImg = content.images.get(0);
             int maxImgW = Math.min(240, width / 2);
             int maxImgH = 150;
 
-            // アスペクト比を維持してスケーリング
             double scale = Math.min((double) maxImgW / mainImg.getWidth(), (double) maxImgH / mainImg.getHeight());
             int drawW = Math.max(60, (int) (mainImg.getWidth() * scale));
             int drawH = Math.max(40, (int) (mainImg.getHeight() * scale));
@@ -214,33 +214,24 @@ public class BuiltinSearchEngine implements IBrowserEngine {
             int imgX = width - padding - drawW;
             int imgY = curY;
 
-            // 写真枠線（シャドウ＆ボーダー）
             g.setColor(new Color(230, 233, 238));
             g.fillRoundRect(imgX - 3, imgY - 3, drawW + 6, drawH + 6, 8, 8);
             g.setColor(new Color(200, 205, 210));
             g.drawRoundRect(imgX - 3, imgY - 3, drawW + 6, drawH + 6, 8, 8);
 
-            // 画像の描画！
             g.drawImage(mainImg, imgX, imgY, drawW, drawH, null);
 
-            // 本文段落を画像の左側に回り込ませて描画
-            int textMaxWidth = width - drawW - (padding * 2) - 15;
             g.setColor(new Color(55, 60, 65));
             g.setFont(new Font("SansSerif", Font.PLAIN, 12));
 
             int textY = curY;
             for (String paragraph : content.paragraphs) {
-                if (textY < curY + drawH + 20 && textY < docHeight - 20) {
-                    g.drawString(paragraph, padding, textY);
-                    textY += 20;
-                } else if (textY < docHeight - 20) {
-                    // 画像より下の段落は横幅いっぱいに描画
+                if (textY < docHeight - 20) {
                     g.drawString(paragraph, padding, textY);
                     textY += 20;
                 }
             }
         } else {
-            // 画像がない場合は通常レイアウト
             g.setColor(new Color(55, 60, 65));
             g.setFont(new Font("SansSerif", Font.PLAIN, 12));
             for (String paragraph : content.paragraphs) {
@@ -273,11 +264,12 @@ public class BuiltinSearchEngine implements IBrowserEngine {
 
     private List<SearchResult> fetchSearchResults(String query) {
         List<SearchResult> list = new ArrayList<>();
+        HttpURLConnection conn = null;
         try {
             String encoded = URLEncoder.encode(query, StandardCharsets.UTF_8);
             String urlStr = "https://html.duckduckgo.com/html/?q=" + encoded;
             URL url = URI.create(urlStr).toURL();
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn = (HttpURLConnection) url.openConnection();
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
             conn.setConnectTimeout(1500);
             conn.setReadTimeout(1500);
@@ -309,7 +301,11 @@ public class BuiltinSearchEngine implements IBrowserEngine {
                     }
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            LOGGER.debug("Builtin search fetch failed: {}", e.getMessage());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
 
         if (list.isEmpty()) {
             list.add(new SearchResult(query + " - Wikipedia 百科事典", "https://ja.wikipedia.org/wiki/" + query, "「" + query + "」についての詳細な百科事典記事。概要、歴史、関連トピックを閲覧できます。"));
@@ -324,10 +320,11 @@ public class BuiltinSearchEngine implements IBrowserEngine {
         String title = "Web Page";
         List<String> paragraphs = new ArrayList<>();
         List<BufferedImage> images = new ArrayList<>();
+        HttpURLConnection conn = null;
 
         try {
             URL url = URI.create(urlStr).toURL();
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn = (HttpURLConnection) url.openConnection();
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
             conn.setConnectTimeout(1500);
             conn.setReadTimeout(1500);
@@ -343,14 +340,12 @@ public class BuiltinSearchEngine implements IBrowserEngine {
                 }
                 String html = sb.toString();
 
-                // タイトル抽出
                 Pattern pTitle = Pattern.compile("<title>(.*?)</title>", Pattern.CASE_INSENSITIVE);
                 Matcher mTitle = pTitle.matcher(html);
                 if (mTitle.find()) {
                     title = cleanHtml(mTitle.group(1));
                 }
 
-                // 【画像URL抽出】og:image または img src
                 List<String> imgUrls = new ArrayList<>();
                 Pattern pOg = Pattern.compile("<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
                 Matcher mOg = pOg.matcher(html);
@@ -367,13 +362,13 @@ public class BuiltinSearchEngine implements IBrowserEngine {
                     }
                 }
 
-                // 画像のダウンロード
                 for (String iUrl : imgUrls) {
+                    HttpURLConnection iconn = null;
                     try {
                         BufferedImage cached = imageCache.get(iUrl);
                         if (cached == null) {
                             URL iu = URI.create(iUrl).toURL();
-                            HttpURLConnection iconn = (HttpURLConnection) iu.openConnection();
+                            iconn = (HttpURLConnection) iu.openConnection();
                             iconn.setRequestProperty("User-Agent", "Mozilla/5.0");
                             iconn.setConnectTimeout(1000);
                             iconn.setReadTimeout(1000);
@@ -386,12 +381,14 @@ public class BuiltinSearchEngine implements IBrowserEngine {
                         }
                         if (cached != null && cached.getWidth() > 50 && cached.getHeight() > 50) {
                             images.add(cached);
-                            break; // 1枚取得できれば十分
+                            break;
                         }
-                    } catch (Exception ignored) {}
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (iconn != null) iconn.disconnect();
+                    }
                 }
 
-                // 段落テキスト抽出
                 Pattern pP = Pattern.compile("<(p|h1|h2|h3)[^>]*>(.*?)</\\1>", Pattern.CASE_INSENSITIVE);
                 Matcher mP = pP.matcher(html);
                 while (mP.find() && paragraphs.size() < 20) {
@@ -404,6 +401,8 @@ public class BuiltinSearchEngine implements IBrowserEngine {
         } catch (Exception e) {
             title = "Web Page";
             paragraphs.add(urlStr + " を読み込みました。");
+        } finally {
+            if (conn != null) conn.disconnect();
         }
 
         if (paragraphs.isEmpty()) {
@@ -450,6 +449,6 @@ public class BuiltinSearchEngine implements IBrowserEngine {
         return true;
     }
 
-    public static record SearchResult(String title, String url, String snippet) {}
-    public static record WebPageContent(String title, List<String> paragraphs, List<BufferedImage> images) {}
+    public record SearchResult(String title, String url, String snippet) {}
+    public record WebPageContent(String title, List<String> paragraphs, List<BufferedImage> images) {}
 }
